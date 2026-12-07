@@ -1,0 +1,16 @@
+[package]
+name = "agent-editor-host"
+version = "0.1.0"
+edition = "2024"
+description = "Reference downstream host for agent-editor layers"
+
+[dependencies]
+agent-editor = { path = ".." }
+agent-renderer = { path = "C:/resource/agent-renderer/crates/agent-renderer" }
+agent-renderer-ipc = { path = "C:/resource/agent-renderer/crates/agent-renderer-ipc" }
+agent-renderer-viewport = { path = "C:/resource/agent-renderer/crates/agent-renderer-viewport" }
+glam = "0.30"
+pollster = "0.4"
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+winit = "0.30"

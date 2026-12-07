@@ -1,0 +1,17 @@
+[package]
+name = "agent-editor"
+version = "0.1.0"
+edition = "2024"
+description = "GPU-free controller-driven isometry transform editor layer"
+
+[workspace]
+members = ["agent-editor-host"]
+resolver = "3"
+
+[dependencies]
+agent-renderer-core = { path = "C:/resource/agent-renderer/crates/agent-renderer-core" }
+glam = "0.30"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+postcard = { version = "1", features = ["alloc"] }
