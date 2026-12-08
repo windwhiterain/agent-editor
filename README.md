@@ -29,34 +29,55 @@ SPEC 里 controller 的数据是 `DataEnum<C, E>`：一份 context `C`，一份 
 
 - 库拥有：controller 数据、编辑语义、gizmo 的几何表达、ID 纹理拾取、layer 协议。
 - 下游 app 拥有：PCG 计算图、几何、窗口、相机、渲染器，以及"context 如何随管线更新、edited data 如何写回几何"的策略。
-- 两边的约定：下游每帧把管线算出的 context 和 group position 写回 `Group`（`Editor::root_mut()`），再把 editor 改过的 `E` 读出来写回几何。参考宿主里的 `apply_bones_from_editor` / `sync_editor` 就是这个来回。
+- 两边的约定：下游每帧把管线算出的 context 和 point position 写回 `Point`（`Editor::root_mut()`），再把 editor 改过的 `E` 读出来写回几何。参考宿主里的 `apply_bones_from_editor` / `sync_editor` 就是这个来回。
 
 ## 数据模型
 
-### Group
+### Point
 
 - `schema: SchemaId`
 - `position: R3`
 - `controllers: Controller[]`
 - `current_controller: Index`
-- `children: Group[]`
+- `handle: bool` —— 它自己是不是手柄；`false` 就是“只在树上给数据”
+- `children: Point[]` —— 永远在屏幕上的点（骨架的树）
 
-`GroupSchema { colors: Color[] }` 按 controller 序号给颜色。
+`handle` 的 point 在自己的位置画一个点，被描边、被拖动、被 `Tab` 换 controller；`handle = false` 的 point 只在树上、`find` 得到，什么都不画也不拾取（骨架的关节就是这样：它的编辑由它上面的 group 完成）。
 
-每个 group 在自己的位置画一个点。鼠标通过 ID 纹理搜索 snap 到最近的 group，复杂度不随 group 数量增长；snap 到的 group 的点加描边；`Tab` 切换它的 `current_controller`；当前 controller 用 schema 的颜色画。
+### Schema
+
+- `colors: Color[]`
+
+按“`Tab` 会转到的东西”的序号给颜色：point 的 controller，或 group 的每一组 points。
+
+### Group
+
+- `schema: SchemaId`
+- `position: R3` —— 开关自己的位置（不是借某个 point 的）
+- `open: bool` —— 开关本身：当前那组 points 在不在屏幕上
+- `sets: PointSet[]` —— 多组 points，`Tab` 转下一组
+- `current: Index`
+
+### PointSet
+
+- `points: Point[]`
+
+**group 是自己的节点**，不挂在任何 point 上：一个地方 + 一个 bool + 若干组 points。它在自己的位置画一个开关，颜色取 schema 里 `current` 那组的颜色；关着是实心小圆点，打开是绕着那里的一圈环——环心留空，所以站在那个位置上的点（比如当前时刻的 key 点）在里面看得见、也点得到。点击它就是一个**点击**，不是拖动：`open` 取反，当前那组 points 随之出现或消失。`Tab` 在开关上转下一组 points，颜色跟着转；`Tab` 在 point 上照旧转它的 controller。
+
+开关的 ID 占拾取空间的最高位（`Hit::Switch`，`SWITCH_BASE = 0x8000_0000`），所以从 ID 纹理读回来的一个像素自己就能说明点中的是 point 还是某个 group 的开关；下游的 point id 因此要低于 `SWITCH_BASE`。
 
 ### `DataEnum<C, E>`
 
-snap 到的 group 的 `current_controller`：
+snap 到的 point 的 `current_controller`：
 
-- 按它的数据画在 group 的位置；
+- 按它的数据画在 point 的位置；
 - 鼠标拖动修改它的 edited data。
 
 | | `C` = `Frame { origin, linear }`，`E` = R3 | `C` = `{ linear, axis, scale }`，`E` = SO3 |
 |---|---|---|
 | 含义 | `linear` 把关节的父坐标系向量映到世界（带缩放、镜像、剪切），`origin` 是关节在世界里静止的位置；`E` 是局部平移减去静止平移 | `linear` 是不含自身缩放的静止基，`scale` 是那份缩放，`axis` 是关节自身空间里骨棒的方向；`E` 是相对静止的局部旋转。编辑夹在 `linear` 和 `scale` 之间：`linear · E · scale` |
 | 画 | `C.origin` 到 `C.origin + C.linear · E` 的线段；按住 Q/W/E 显示沿 `C.linear` 的 x/y/z 像的轴轨 | 对 `E` 关于 `C.axis` 做 swing-twist 分解；箭头从 `C.linear · C.axis` 旋转出去；按 twist 角红（+）/ 白（0）/ 蓝（−）着色 |
-| 改 | 屏幕拖动换算成 group 位置处的世界位移，`E += C.linear⁻¹ · delta`；Q/W/E 把 delta 约束到 `C` 的 x/y/z 轴，可组合 | delta 经 `(C.linear · E)⁻¹` 进关节自身空间；不按键把 swing 的单位端点移向 delta，Q 把 twist 移向 delta |
+| 改 | 屏幕拖动换算成 point 位置处的世界位移，`E += C.linear⁻¹ · delta`；Q/W/E 把 delta 约束到 `C` 的 x/y/z 轴，可组合 | delta 经 `(C.linear · E)⁻¹` 进关节自身空间；不按键把 swing 的单位端点移向 delta，Q 把 twist 移向 delta |
 
 ## Flow
 
@@ -71,7 +92,7 @@ snap 到的 group 的 `current_controller`：
 愿景里"controller 随几何穿过 PCG 图"是远景；今天落地的是它的基础：
 
 - 两个 controller variant：R3（`Frame` + 平移）和 SO3（`SO3Context { linear, axis, scale }` + 四元数）。
-- `Group` / `GroupSchema`、ID 纹理拾取、gizmo 几何、图级 layer 协议、`Editor` 状态机。
+- `Point` / `Group` / `Schema`、ID 纹理拾取、gizmo 几何、图级 layer 协议、`Editor` 状态机。
 - 库本身不依赖 `wgpu`、`winit`、`pollster` 或 renderer 后端；它用 `agent-renderer-core` 的图 schema 表达 layer，窗口、相机、场景、帧循环和 renderer 属于下游 `agent-editor-host`。
 - `agent-editor-host` 是参考下游：一个 ISO 骨骼树，演示 context 派生和 edited data 回写。
 
@@ -79,7 +100,7 @@ snap 到的 group 的 `current_controller`：
 
 - PCG 计算图不在库里。controller 在图里怎么传播由下游的管线决定，库只要求它以 `(C, E)` 的形式进出。
 - 只有 R3 / SO3 两个 variant。
-- 没有独立的 agent IPC 协议；agent 修改 edited data 就是直接写 `Group` 里的数据。
+- 没有独立的 agent IPC 协议；agent 修改 edited data 就是直接写 `Point` 里的数据。
 
 ## 运行
 
@@ -97,10 +118,11 @@ cargo run -p agent-editor-host --bin iso_transform_tree -- --smoke
 
 ## 操作
 
-- 鼠标悬停：通过 group ID 纹理拾取光标附近最近的 group。
-- `Tab`：切换当前拾取 group 的 controller。
+- 鼠标悬停：通过 ID 纹理拾取光标附近最近的手柄或开关。
+- 左键单击开关：打开或关上它——打开时当前那组 points 出现、可点、可拖。
+- `Tab`：在 point 上换它的 controller；在开关上换 group 的下一组 points（颜色跟着换）。
 - 左键拖动：编辑当前 controller。
-  - R3：group 的点跟随光标移动。
+  - R3：point 的点跟随光标移动。
   - SO3：默认把箭头朝拖动方向摆动。
 - `Q` / `W` / `E`：
   - R3：分别约束 context 的 X / Y / Z 轴，可组合；按住时会显示对应的轴轨。
@@ -112,13 +134,13 @@ cargo run -p agent-editor-host --bin iso_transform_tree -- --smoke
 
 ### `agent-editor`（无 GPU）
 
-- `src/controller.rs`：带独立 context 的 `DataEnum`、`R3`、`SO3`、`SO3Context`、`GroupSchema`、`Group`、swing-twist 分解与控制器语义。
+- `src/controller.rs`：带独立 context 的 `DataEnum`、`R3`、`SO3`、`SO3Context`、`Schema`、`Point`、`Group`、`Hit`、swing-twist 分解与控制器语义。
 - `src/isometry.rs`：静止帧 `Frame`（可带缩放、镜像、剪切）、刚体 `Isometry` 和最短弧旋转。
 - `src/camera.rs`：轨道相机，以及从下游 `View` 推导相机基和透视尺度。
 - `src/input.rs`：与窗口无关的输入词汇、屏幕 delta 到 controller context 的转换、Q/W/E 轴约束、拖动与待解析拾取状态。
-- `src/geometry.rs`：圆点、圆环、圆头线段的 CPU 几何生成。
-- `src/gizmo.rs`：group point、R3 context 线段/轴轨、SO3 context 箭头/扭角配色/描边和 `GizmoStyle`。
-- `src/picking.rs`：group ID 编码、原始 RGBA8 区域解析和最近非零 ID 搜索。
+- `src/geometry.rs`：圆点、圆环、圆头线段和带屏幕偏移的圆形的 CPU 几何生成。
+- `src/gizmo.rs`：point 的点与描边、group 开关的圆点/环（画在 group 自己的位置上）、R3 context 线段/轴轨、SO3 context 箭头/扭角配色/描边和 `GizmoStyle`。
+- `src/picking.rs`：point ID 编码、原始 RGBA8 区域解析和最近非零 ID 搜索。
 - `src/protocol.rs`：`View`、`LayerProgram`、`LayerFrame`、`PickQuery`、`PickRegion`。
 - `src/layer.rs`：形状顶点字节、camera uniform、pipeline 声明与颜色/ID pass。
 - `src/editor.rs`：`Editor` 状态机、输入策略、revision 化 layer frame 输出。
@@ -138,22 +160,22 @@ editor 每帧输出图级 `LayerFrame`：
 
 - 静态 `LayerProgram` 声明 namespace 内的 pipeline、buffer、texture 和 ID texture。
 - `color_passes` 加载下游 surface，只清 layer 自己的 depth，因此 gizmo 默认位于最上层。
-- `id_passes` 清 ID texture 为全零，并用硬边形状输出 group ID。
+- `id_passes` 清 ID texture 为全零，并用硬边形状输出 point（或它的开关）的 ID。
 - 下游只负责合并资源、执行 pass，并按 `PickQuery` 回读矩形 RGBA8。
-- editor 用绝对像素坐标在固定半径核内找最近非零 ID；查找复杂度不随 group 数量增长。
+- editor 用绝对像素坐标在固定半径核内找最近非零 ID；查找复杂度不随 point 数量增长。
 
 ## 参考宿主：ISO transform 树
 
-editor 不假设同一个 group 的 controller 共享 orientation，也不拥有 transform 层级。`Group` 只提供世界空间 `position`、controller 列表和子节点；每个 controller 自带 context。
+editor 不假设同一个 point 的 controller 共享 orientation，也不拥有 transform 层级。`Point` 只提供世界空间 `position`、controller 列表、子节点和一个可选的 group；每个 controller 自带 context。
 
 下游 host 在 `Bone` 里持有 rest / current isometry，每次输入之后做两件事：
 
 - `apply_bones_from_editor`：把 edited data 写回 `Bone.current`（R3 → 父坐标系下的平移；SO3 → `rest.rotation · data.rotation`），`Bone.rest` 始终不变。
-- `sync_editor`：从骨骼派生 group position 和每个 controller 的 context，写回 editor。
+- `sync_editor`：从骨骼派生 point 的位置和每个 controller 的 context，写回 editor。
   - R3：context 是父骨骼当前的 world frame，edited data 是骨骼在父坐标系下的平移。
   - SO3：context 的 `linear` 是骨骼的 rest world rotation，`axis = Z`，`scale = I`；edited data 是相对 rest 的 world 旋转 `rest⁻¹ · current`。
 
-拖动时，editor 在 group 的世界位置把屏幕 delta 换算到世界，再变换到当前 controller 自己的 context。因此同一个 group 上的 R3 与 SO3 可以使用完全无关的 orientation。
+拖动时，editor 在 point 的世界位置把屏幕 delta 换算到世界，再变换到当前 controller 自己的 context。因此同一个 point 上的 R3 与 SO3 可以使用完全无关的 orientation。
 
 ## 用虚拟窗口事件检查
 

@@ -3,23 +3,31 @@
 use std::collections::BTreeMap;
 
 use crate::camera::ViewCamera;
-use crate::controller::{DataEnum, Group, GroupId, GroupSchema, SchemaId};
+use crate::controller::{DataEnum, Group, Hit, Point, PointId, Schema, SchemaId};
 use crate::gizmo::{self, GizmoStyle};
 use crate::input::{
-    InputEvent, Interaction, Key, PointerButton, ScreenDelta, apply_group_drag,
+    InputEvent, Interaction, Key, PointerButton, ScreenDelta, apply_point_drag,
     screen_delta_to_frame_at,
 };
 use crate::layer;
 use crate::protocol::{BufferUpdate, LayerFrame, LayerProgram, PickRegion, TextureUpdate, View};
 
-/// Owns controller trees, schemas, interaction state, and layer production.
+/// Owns controller trees, groups, schemas, interaction state, and layer
+/// production.
+///
+/// Two kinds of node share the frame: the point tree — each point a world
+/// position, its controllers and a disc of its own — and the groups, which are
+/// independent of it: a place, a switch, a colour and the groups of points
+/// behind that switch. The switch is the editor's own; clicking it turns the
+/// group over, and `Tab` on it turns to the next group of points.
 ///
 /// The downstream application still owns the camera and decides how controller
 /// data is written into transforms. It calls [`Editor::set_root`] or mutates
 /// [`Editor::root_mut`], applies its policy, then asks for a new layer frame.
 pub struct Editor {
-    root: Option<Group>,
-    schemas: BTreeMap<SchemaId, GroupSchema>,
+    root: Option<Point>,
+    groups: Vec<Group>,
+    schemas: BTreeMap<SchemaId, Schema>,
     interaction: Interaction,
     style: GizmoStyle,
     namespace: u32,
@@ -37,9 +45,10 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(schemas: BTreeMap<SchemaId, GroupSchema>) -> Self {
+    pub fn new(schemas: BTreeMap<SchemaId, Schema>) -> Self {
         Self {
             root: None,
+            groups: Vec::new(),
             schemas,
             interaction: Interaction::default(),
             style: GizmoStyle::default(),
@@ -68,19 +77,32 @@ impl Editor {
         self
     }
 
-    pub fn set_root(&mut self, root: Group) {
+    pub fn set_root(&mut self, root: Point) {
         self.root = Some(root);
     }
 
-    pub fn root(&self) -> Option<&Group> {
+    pub fn root(&self) -> Option<&Point> {
         self.root.as_ref()
     }
 
-    pub fn root_mut(&mut self) -> Option<&mut Group> {
+    pub fn root_mut(&mut self) -> Option<&mut Point> {
         self.root.as_mut()
     }
 
-    pub fn schemas(&self) -> &BTreeMap<SchemaId, GroupSchema> {
+    /// Replaces the groups: what the switches stand for, and what they hold.
+    pub fn set_groups(&mut self, groups: Vec<Group>) {
+        self.groups = groups;
+    }
+
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    pub fn groups_mut(&mut self) -> &mut Vec<Group> {
+        &mut self.groups
+    }
+
+    pub fn schemas(&self) -> &BTreeMap<SchemaId, Schema> {
         &self.schemas
     }
 
@@ -116,6 +138,7 @@ impl Editor {
     pub fn layer_frame(&mut self, view: View) -> LayerFrame {
         let geometry = gizmo::build_geometry(
             self.root.as_ref(),
+            &self.groups,
             &self.schemas,
             self.interaction.snapped,
             self.interaction.dragging.is_some(),
@@ -196,7 +219,7 @@ impl Editor {
             InputEvent::Key { key, pressed } => match key {
                 Key::Tab => {
                     if pressed {
-                        self.cycle_snapped_controller();
+                        self.cycle_snapped();
                     }
                 }
                 Key::Escape => {}
@@ -217,7 +240,20 @@ impl Editor {
                 PointerButton::Primary => {
                     if pressed {
                         self.interaction.pending_pick = None;
-                        self.interaction.begin_drag();
+                        // A press on a switch turns its group over and grabs
+                        // nothing: the points inside come on screen, or go.
+                        // Anywhere else it is the start of a drag.
+                        match self.interaction.snapped {
+                            Some(Hit::Switch(id)) => {
+                                self.toggle_group(id);
+                            }
+                            // A point that is only data draws no handle, so a
+                            // stale pick that still names it grabs nothing.
+                            Some(Hit::Point(id)) if !self.point_has_handle(id) => {}
+                            _ => {
+                                self.interaction.begin_drag();
+                            }
+                        }
                     } else {
                         self.interaction.end_drag();
                     }
@@ -269,12 +305,42 @@ impl Editor {
         self.interaction.resolve_pick(region);
     }
 
-    fn cycle_snapped_controller(&mut self) {
-        let Some(id) = self.interaction.snapped else {
-            return;
-        };
-        if let Some(group) = self.root.as_mut().and_then(|root| root.find_mut(id)) {
-            group.cycle_current_controller();
+    /// Turns the switch of the group with this id over — opening it or putting
+    /// it away. Answers whether there was such a group.
+    pub fn toggle_group(&mut self, id: PointId) -> bool {
+        match self.groups.iter_mut().find(|group| group.id == id) {
+            Some(group) => {
+                group.toggle();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The groups whose switches are on, in the order they were given.
+    pub fn open_groups(&self) -> Vec<PointId> {
+        self.groups
+            .iter()
+            .filter(|group| group.open)
+            .map(|group| group.id)
+            .collect()
+    }
+
+    /// `Tab`: on a point, the next controller; on a switch, the next group of
+    /// points — and so its colour.
+    fn cycle_snapped(&mut self) {
+        match self.interaction.snapped {
+            Some(Hit::Point(id)) => {
+                if let Some(point) = find_point_mut(&mut self.root, &mut self.groups, id) {
+                    point.cycle_current_controller();
+                }
+            }
+            Some(Hit::Switch(id)) => {
+                if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
+                    group.cycle_current();
+                }
+            }
+            None => {}
         }
     }
 
@@ -290,15 +356,12 @@ impl Editor {
         let Some(id) = self.interaction.dragging else {
             return;
         };
-        let Some(root) = self.root.as_ref() else {
+        let Some((position, controller)) = self.point_context(id) else {
             return;
         };
-        let Some((position, controller)) = controller_context(root, id) else {
-            return;
-        };
-        // Screen deltas are converted at the group's world position, then
+        // Screen deltas are converted at the point's world position, then
         // expressed in this controller's own frame. Controllers on the same
-        // group are therefore free to use unrelated frames — and a rig's
+        // point are therefore free to use unrelated frames — and a rig's
         // mirrored one maps the delta by its own linear map, not by a rotation.
         let linear = match &controller.data {
             DataEnum::R3 { context, .. } => context.linear,
@@ -313,25 +376,52 @@ impl Editor {
             view.height,
         );
         let rotation_amount = 1.0 - (-delta.dx.hypot(delta.dy) * 0.018).exp();
-        if let Some(group) = self.root.as_mut().and_then(|root| root.find_mut(id)) {
-            apply_group_drag(group, frame, self.interaction.axes, rotation_amount);
+        if let Some(point) = find_point_mut(&mut self.root, &mut self.groups, id) {
+            apply_point_drag(point, frame, self.interaction.axes, rotation_amount);
         }
+    }
+
+    /// The point with this id, wherever it is: in the tree, or inside a group —
+    /// open or closed, since an edit already in flight has to find it.
+    pub fn find_point(&self, id: PointId) -> Option<&Point> {
+        find_point(&self.root, &self.groups, id)
+    }
+
+    pub fn find_point_mut(&mut self, id: PointId) -> Option<&mut Point> {
+        find_point_mut(&mut self.root, &mut self.groups, id)
+    }
+
+    /// A point anywhere in the frame: the tree's, or one a group holds.
+    fn point_has_handle(&self, id: PointId) -> bool {
+        find_point(&self.root, &self.groups, id).is_some_and(|point| point.handle)
+    }
+
+    fn point_context(
+        &self,
+        id: PointId,
+    ) -> Option<(crate::controller::R3, &crate::controller::Controller)> {
+        let point = find_point(&self.root, &self.groups, id)?;
+        Some((point.position, point.current_controller()?))
     }
 }
 
-fn controller_context(
-    group: &Group,
-    id: GroupId,
-) -> Option<(crate::controller::R3, &crate::controller::Controller)> {
-    if group.id == id {
-        return group
-            .current_controller()
-            .map(|controller| (group.position, controller));
+/// The point with this id, wherever it is: in the tree, or inside a group's
+/// sets — open or closed, since an edit already in flight has to find it.
+fn find_point<'a>(root: &'a Option<Point>, groups: &'a [Group], id: PointId) -> Option<&'a Point> {
+    root.as_ref()
+        .and_then(|root| root.find(id))
+        .or_else(|| groups.iter().find_map(|group| group.find(id)))
+}
+
+fn find_point_mut<'a>(
+    root: &'a mut Option<Point>,
+    groups: &'a mut [Group],
+    id: PointId,
+) -> Option<&'a mut Point> {
+    if let Some(found) = root.as_mut().and_then(|root| root.find_mut(id)) {
+        return Some(found);
     }
-    group
-        .children
-        .iter()
-        .find_map(|child| controller_context(child, id))
+    groups.iter_mut().find_map(|group| group.find_mut(id))
 }
 
 #[cfg(test)]
@@ -340,7 +430,7 @@ mod tests {
     use glam::Mat3;
 
     use super::*;
-    use crate::controller::{Color, Controller, GroupId, R3, SO3, SO3Context};
+    use crate::controller::{Color, Controller, PointSet, R3, SO3, SO3Context};
     use crate::picking::encode_id_bytes;
     use glam::{Quat, Vec3};
 
@@ -353,26 +443,85 @@ mod tests {
         }
     }
 
+    fn controllers() -> Vec<Controller> {
+        vec![
+            Controller::r3(Frame::identity(), R3::new(Vec3::ZERO)),
+            Controller::so3(
+                SO3Context::new(Mat3::IDENTITY, Vec3::Z, Mat3::IDENTITY),
+                SO3::new(Quat::IDENTITY),
+            ),
+        ]
+    }
+
     fn editor() -> Editor {
         let schemas = BTreeMap::from([(
             SchemaId::new(1),
-            GroupSchema::new([Color::ORANGE, Color::PURPLE]),
+            Schema::new([Color::ORANGE, Color::PURPLE]),
         )]);
-        let group = Group::new(
-            GroupId::new(1),
+        let mut point = Point::new(
+            PointId::new(1),
             SchemaId::new(1),
             R3::new(Vec3::ZERO),
-            vec![
-                Controller::r3(Frame::identity(), R3::new(Vec3::ZERO)),
-                Controller::so3(
-                    SO3Context::new(Mat3::IDENTITY, Vec3::Z, Mat3::IDENTITY),
-                    SO3::new(Quat::IDENTITY),
-                ),
-            ],
+            controllers(),
+        );
+        point = point.with_child(Point::new(
+            PointId::new(8),
+            SchemaId::new(1),
+            R3::new(Vec3::Z),
+            Vec::new(),
+        ));
+        // A group of its own, holding two groups of points: the one it shows
+        // first, and the one `Tab` turns to.
+        let first = PointSet::new(vec![
+            Point::new(
+                PointId::new(2),
+                SchemaId::new(1),
+                R3::new(Vec3::X),
+                Vec::new(),
+            ),
+            Point::new(
+                PointId::new(3),
+                SchemaId::new(1),
+                R3::new(Vec3::Y),
+                Vec::new(),
+            ),
+        ]);
+        let second = PointSet::new(vec![Point::new(
+            PointId::new(4),
+            SchemaId::new(1),
+            R3::new(Vec3::new(0.0, 1.0, 1.0)),
+            Vec::new(),
+        )]);
+        let group = Group::new(
+            PointId::new(9),
+            SchemaId::new(1),
+            R3::new(Vec3::new(2.0, 0.0, 0.0)),
+            vec![first, second],
         );
         let mut editor = Editor::new(schemas);
-        editor.set_root(group);
+        editor.set_root(point);
+        editor.set_groups(vec![group]);
         editor
+    }
+
+    fn press(editor: &mut Editor, pressed: bool) {
+        editor.on_input(
+            InputEvent::PointerButton {
+                button: PointerButton::Primary,
+                pressed,
+            },
+            view(),
+        );
+    }
+
+    fn tab(editor: &mut Editor) {
+        editor.on_input(
+            InputEvent::Key {
+                key: Key::Tab,
+                pressed: true,
+            },
+            view(),
+        );
     }
 
     #[test]
@@ -389,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_requests_pick_and_readback_snaps_group() {
+    fn cursor_requests_pick_and_readback_snaps_point() {
         let mut editor = editor();
         let view = view();
         editor.on_input(InputEvent::CursorMoved { x: 100.0, y: 120.0 }, view);
@@ -404,13 +553,125 @@ mod tests {
             rgba8: encode_id_bytes(1).to_vec(),
         };
         editor.resolve_pick(&region);
-        assert_eq!(editor.interaction().snapped, Some(GroupId::new(1)));
+        assert_eq!(
+            editor.interaction().snapped,
+            Some(Hit::Point(PointId::new(1)))
+        );
     }
 
     #[test]
-    fn tab_cycles_the_snapped_controller() {
+    fn a_press_on_the_switch_opens_the_group_and_a_press_on_a_point_drags_it() {
         let mut editor = editor();
-        editor.interaction.set_snapped(Some(GroupId::new(1)));
+        let switch = PointId::new(9);
+        assert!(editor.open_groups().is_empty());
+
+        // The switch sits at the group's own place. A press on it turns the
+        // group over and grabs nothing.
+        editor
+            .interaction_mut()
+            .set_snapped(Some(Hit::Switch(switch)));
+        press(&mut editor, true);
+        assert_eq!(editor.open_groups(), vec![switch]);
+        assert_eq!(editor.interaction().dragging, None);
+        press(&mut editor, false);
+
+        // And only now are the points it holds drawn and pickable: pressing one
+        // of them drags it.
+        editor
+            .interaction_mut()
+            .set_snapped(Some(Hit::Point(PointId::new(2))));
+        press(&mut editor, true);
+        assert_eq!(editor.interaction().dragging, Some(PointId::new(2)));
+        press(&mut editor, false);
+
+        // The same switch closes it again.
+        editor
+            .interaction_mut()
+            .set_snapped(Some(Hit::Switch(switch)));
+        press(&mut editor, true);
+        assert!(editor.open_groups().is_empty());
+        assert!(editor.groups()[0].visible().is_empty());
+    }
+
+    #[test]
+    fn a_point_without_a_handle_is_not_drawn_and_grabs_nothing() {
+        let mut editor = editor();
+        // The root is data only, as a rig's joints are.
+        editor.root_mut().unwrap().handle = false;
+        let id = PointId::new(1);
+        editor.interaction_mut().set_snapped(Some(Hit::Point(id)));
+        press(&mut editor, true);
+        assert_eq!(
+            editor.interaction().dragging,
+            None,
+            "a stale pick grabs nothing"
+        );
+    }
+
+    #[test]
+    fn only_an_open_groups_points_are_drawn() {
+        let mut editor = editor();
+        // The two handles of the point tree, and the closed group's switch.
+        let shut = editor.layer_frame(view());
+        assert_eq!(
+            shapes_uploaded(&shut),
+            2 + 2 + 2,
+            "two handles and a switch"
+        );
+        assert!(editor.toggle_group(PointId::new(9)));
+        let open = editor.layer_frame(view());
+        assert_eq!(open.buffers.len(), 1, "the shape buffer changed");
+        assert_eq!(
+            shapes_uploaded(&open),
+            2 + 2 + 1 + 4,
+            "two handles, the open switch's ring, and a handle and rim for each of the two points"
+        );
+    }
+
+    #[test]
+    fn tab_cycles_the_snapped_point_and_the_snapped_group() {
+        let mut editor = editor();
+        // A point: its own controllers, as always.
+        editor
+            .interaction
+            .set_snapped(Some(Hit::Point(PointId::new(1))));
+        tab(&mut editor);
+        assert_eq!(editor.root().unwrap().current_controller.0, 1);
+
+        // A switch: the groups of points behind it, and their colour.
+        editor
+            .interaction
+            .set_snapped(Some(Hit::Switch(PointId::new(9))));
+        assert_eq!(editor.groups()[0].current.0, 0);
+        tab(&mut editor);
+        assert_eq!(editor.groups()[0].current.0, 1);
+        tab(&mut editor);
+        assert_eq!(editor.groups()[0].current.0, 0);
+    }
+
+    /// How many primitives the frame's shape buffer holds.
+    fn shapes_uploaded(frame: &LayerFrame) -> usize {
+        frame.buffers[0].bytes.len() / (crate::geometry::VERTEX_STRIDE * 6)
+    }
+
+    #[test]
+    fn tab_cycles_the_snapped_controllers_point() {
+        let mut editor = editor();
+        editor
+            .interaction
+            .set_snapped(Some(Hit::Point(PointId::new(1))));
+        editor.on_input(
+            InputEvent::Key {
+                key: Key::Tab,
+                pressed: true,
+            },
+            view(),
+        );
+        assert_eq!(editor.root().unwrap().current_controller.0, 1);
+        // A switch has no controller to cycle: `Tab` on one does nothing.
+        editor
+            .interaction
+            .set_snapped(Some(Hit::Switch(PointId::new(1))));
         editor.on_input(
             InputEvent::Key {
                 key: Key::Tab,

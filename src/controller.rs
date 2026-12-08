@@ -1,4 +1,11 @@
-//! Controller data, schemas, groups, and the R3/SO3 editing semantics from SPEC.
+//! Controller data, schemas, points and groups, and the R3/SO3 editing
+//! semantics from SPEC.
+//!
+//! A [`Point`] is one selectable position with its controllers — what SPEC calls
+//! a group, before groups became the thing a switch opens. A [`Group`] is the
+//! other direction: several points held together on one boolean, drawn and
+//! picked only while that boolean is on. Clicking a point's switch is how the
+//! points related to the joint the switch sits on come on screen.
 
 use glam::{Mat3, Quat, Vec3};
 
@@ -14,11 +21,63 @@ impl SchemaId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GroupId(pub u32);
+pub struct PointId(pub u32);
 
-impl GroupId {
+impl PointId {
     pub const fn new(id: u32) -> Self {
         Self(id)
+    }
+}
+
+/// The first pick id a switch has: a texel at or above it is a switch's.
+///
+/// The editor bakes this into the switch's texels, so a texel read back from
+/// the ID texture says on its own whether the cursor is on a point or on the
+/// switch beside it. A downstream point id therefore has to stay below it —
+/// two thousand million of them, which is more than a rig or a curve needs.
+pub const SWITCH_BASE: u32 = 0x8000_0000;
+
+/// The low bits of a pick id, which hold the point: all of them but the switch
+/// tag.
+pub const POINT_ID_MASK: u32 = !SWITCH_BASE;
+
+/// What the pointer is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Hit {
+    /// A point's own disc: it selects, drags and cycles controllers. A point
+    /// whose group is open has no disc, and so never appears here.
+    Point(PointId),
+    /// The switch beside a point: clicking it turns the point's group over.
+    Switch(PointId),
+}
+
+impl Hit {
+    /// The point either way — the one hit, or the one whose switch was.
+    pub const fn point(self) -> PointId {
+        match self {
+            Self::Point(id) | Self::Switch(id) => id,
+        }
+    }
+
+    pub const fn is_switch(self) -> bool {
+        matches!(self, Self::Switch(_))
+    }
+
+    /// The id the layer bakes into the ID texture.
+    pub const fn pick_id(self) -> u32 {
+        match self {
+            Self::Point(id) => id.0,
+            Self::Switch(id) => SWITCH_BASE | (id.0 & POINT_ID_MASK),
+        }
+    }
+
+    /// What one non-zero texel of the ID texture names.
+    pub const fn from_pick_id(id: u32) -> Self {
+        if id >= SWITCH_BASE {
+            Self::Switch(PointId::new(id & POINT_ID_MASK))
+        } else {
+            Self::Point(PointId::new(id))
+        }
     }
 }
 
@@ -79,11 +138,11 @@ impl Color {
 
 /// Controller-indexed colours supplied by the downstream application.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct GroupSchema {
+pub struct Schema {
     pub colors: Vec<Color>,
 }
 
-impl GroupSchema {
+impl Schema {
     pub fn new(colors: impl Into<Vec<Color>>) -> Self {
         Self {
             colors: colors.into(),
@@ -413,33 +472,187 @@ impl Controller {
 /// The SPEC's original spelling is retained as a compatibility alias.
 pub type Cotroller = Controller;
 
+/// One group of points behind a group's switch — what `Tab` turns to when it
+/// turns the switch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PointSet {
+    pub points: Vec<Point>,
+}
+
+impl PointSet {
+    pub fn new(points: impl Into<Vec<Point>>) -> Self {
+        Self {
+            points: points.into(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// Finds a point in this group of points.
+    pub fn find(&self, id: PointId) -> Option<&Point> {
+        self.points.iter().find_map(|point| point.find(id))
+    }
+
+    pub fn find_mut(&mut self, id: PointId) -> Option<&mut Point> {
+        self.points.iter_mut().find_map(|point| point.find_mut(id))
+    }
+}
+
+/// A group: a place with a switch on it, and the groups of points behind that
+/// switch.
+///
+/// It is a node of its own — an id its switch is picked by, a schema that gives
+/// each of its groups of points a colour, a position the switch is drawn at, the
+/// one boolean the switch turns over, and several [`PointSet`]s of which one is
+/// current. `Tab` on the switch turns to the next one, and the switch's colour
+/// turns with it. While `open` is off, nothing of the current one is drawn or
+/// picked.
+///
+/// The points may also be built after the switch is opened — a downstream app
+/// that can only say a joint *has* related points, but not where they are until
+/// someone asks to see them, opens an empty group and fills it in later. An
+/// empty group still draws its switch, so it can be turned back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// The id its switch is picked by.
+    pub id: PointId,
+    /// A colour per group of points, indexed by [`Group::current`].
+    pub schema: SchemaId,
+    /// Where that switch is drawn and picked.
+    pub position: R3,
+    /// The switch: whether the current group of points is on screen.
+    pub open: bool,
+    /// The groups of points behind the switch; `Tab` turns to the next.
+    pub sets: Vec<PointSet>,
+    /// Which of them is on screen while `open`.
+    pub current: Index,
+}
+
+impl Group {
+    /// A closed group at `position`, holding `sets`.
+    pub fn new(
+        id: PointId,
+        schema: SchemaId,
+        position: R3,
+        sets: impl Into<Vec<PointSet>>,
+    ) -> Self {
+        Self {
+            id,
+            schema,
+            position,
+            open: false,
+            sets: sets.into(),
+            current: Index::default(),
+        }
+    }
+
+    /// An open group at `position`, holding `sets`.
+    pub fn opened(
+        id: PointId,
+        schema: SchemaId,
+        position: R3,
+        sets: impl Into<Vec<PointSet>>,
+    ) -> Self {
+        Self {
+            open: true,
+            ..Self::new(id, schema, position, sets)
+        }
+    }
+
+    /// Whether it holds no points at all, in any of its groups.
+    pub fn is_empty(&self) -> bool {
+        self.sets.iter().all(PointSet::is_empty)
+    }
+
+    /// The group of points the switch points at.
+    pub fn current_set(&self) -> Option<&PointSet> {
+        self.current.get(&self.sets)
+    }
+
+    /// The group of points the switch points at, to fill in.
+    pub fn current_set_mut(&mut self) -> Option<&mut PointSet> {
+        self.current.get_mut(&mut self.sets)
+    }
+
+    /// The points on screen: the current group's while open, none while closed.
+    pub fn visible(&self) -> &[Point] {
+        if !self.open {
+            return &[];
+        }
+        self.current_set().map_or(&[], |set| set.points.as_slice())
+    }
+
+    /// Turns the switch over, and answers what it now says.
+    pub fn toggle(&mut self) -> bool {
+        self.open = !self.open;
+        self.open
+    }
+
+    /// Turns to the next group of points — and so to its colour. Answers
+    /// whether there was one to turn to.
+    pub fn cycle_current(&mut self) -> bool {
+        if self.sets.is_empty() {
+            return false;
+        }
+        self.current = Index::new((self.current.0 + 1) % self.sets.len());
+        true
+    }
+
+    /// Finds a point in this group, in any of its sets, open or closed: what is
+    /// hidden is still there, and an edit already in flight has to find it.
+    pub fn find(&self, id: PointId) -> Option<&Point> {
+        self.sets.iter().find_map(|set| set.find(id))
+    }
+
+    pub fn find_mut(&mut self, id: PointId) -> Option<&mut Point> {
+        self.sets.iter_mut().find_map(|set| set.find_mut(id))
+    }
+}
+
 /// A selectable point and its controllers. `position` and every controller
 /// context are supplied by the downstream application in world space; the
 /// editor does not impose a transform hierarchy or shared orientation.
+///
+/// A point is a handle of its own — drawn as a disc, picked, dragged, `Tab`bed
+/// through its controllers — unless `handle` says otherwise: a point that is
+/// there only for its data (a rig's joint, whose editing happens through the
+/// groups laid on it) draws nothing and answers no pick.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Group {
-    pub id: GroupId,
+pub struct Point {
+    pub id: PointId,
     pub schema: SchemaId,
     pub position: R3,
     pub controllers: Vec<Controller>,
     pub current_controller: Index,
-    pub children: Vec<Group>,
+    /// Whether the point is drawn and picked as a handle.
+    pub handle: bool,
+    /// Points always on screen, whatever any switch says: the rig's own tree.
+    pub children: Vec<Point>,
 }
 
-impl Group {
-    pub fn new(id: GroupId, schema: SchemaId, position: R3, controllers: Vec<Controller>) -> Self {
+impl Point {
+    pub fn new(id: PointId, schema: SchemaId, position: R3, controllers: Vec<Controller>) -> Self {
         Self {
             id,
             schema,
             position,
             controllers,
             current_controller: Index::default(),
+            handle: true,
             children: Vec::new(),
         }
     }
 
-    pub fn with_child(mut self, child: Group) -> Self {
+    pub fn with_child(mut self, child: Point) -> Self {
         self.children.push(child);
+        self
+    }
+
+    /// Makes the point data only: in the tree, found by id, drawn by nothing.
+    pub fn without_handle(mut self) -> Self {
+        self.handle = false;
         self
     }
 
@@ -460,14 +673,14 @@ impl Group {
         true
     }
 
-    pub fn find(&self, id: GroupId) -> Option<&Group> {
+    pub fn find(&self, id: PointId) -> Option<&Point> {
         if self.id == id {
             return Some(self);
         }
         self.children.iter().find_map(|child| child.find(id))
     }
 
-    pub fn find_mut(&mut self, id: GroupId) -> Option<&mut Group> {
+    pub fn find_mut(&mut self, id: PointId) -> Option<&mut Point> {
         if self.id == id {
             return Some(self);
         }
@@ -642,11 +855,11 @@ mod tests {
     }
 
     #[test]
-    fn controllers_on_one_group_can_have_unrelated_contexts() {
+    fn controllers_on_one_point_can_have_unrelated_contexts() {
         let r3_context = Quat::from_axis_angle(Vec3::X, 0.4);
         let so3_context = Quat::from_axis_angle(Vec3::Y, -0.9);
-        let group = Group::new(
-            GroupId::new(1),
+        let point = Point::new(
+            PointId::new(1),
             SchemaId::new(1),
             R3::new(Vec3::ZERO),
             vec![
@@ -664,18 +877,18 @@ mod tests {
         // be unrelated. Asking a matrix for its rotation costs a couple of ULPs,
         // so rotations are compared on the quaternion's vector part.
         let round =
-            r3_context.conjugate() * Quat::from_mat3(&group.controllers[0].data.frame().linear);
+            r3_context.conjugate() * Quat::from_mat3(&point.controllers[0].data.frame().linear);
         assert!(round.xyz().length() < 1.0e-6, "{round:?}");
         assert_eq!(
-            group.controllers[1].data.frame().linear,
+            point.controllers[1].data.frame().linear,
             Mat3::from_quat(so3_context)
         );
     }
 
     #[test]
-    fn group_cycles_controller_index() {
-        let mut group = Group::new(
-            GroupId::new(1),
+    fn point_cycles_controller_index() {
+        let mut point = Point::new(
+            PointId::new(1),
             SchemaId::new(1),
             R3::new(Vec3::ZERO),
             vec![
@@ -686,10 +899,78 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(group.current_controller, Index::new(0));
-        assert!(group.cycle_current_controller());
-        assert_eq!(group.current_controller, Index::new(1));
-        assert!(group.cycle_current_controller());
-        assert_eq!(group.current_controller, Index::new(0));
+        assert_eq!(point.current_controller, Index::new(0));
+        assert!(point.cycle_current_controller());
+        assert_eq!(point.current_controller, Index::new(1));
+        assert!(point.cycle_current_controller());
+        assert_eq!(point.current_controller, Index::new(0));
+    }
+
+    #[test]
+    fn a_group_shows_the_set_it_is_current_on_only_while_open() {
+        let first = Point::new(
+            PointId::new(2),
+            SchemaId::new(1),
+            R3::new(Vec3::X),
+            Vec::new(),
+        );
+        let second = Point::new(
+            PointId::new(3),
+            SchemaId::new(1),
+            R3::new(Vec3::Y),
+            Vec::new(),
+        );
+        let mut group = Group::new(
+            PointId::new(1),
+            SchemaId::new(1),
+            R3::new(Vec3::ZERO),
+            vec![PointSet::new(vec![first]), PointSet::new(vec![second])],
+        );
+        assert!(!group.open, "a new group starts closed");
+        assert_eq!(group.current, Index::new(0), "on its first group of points");
+        assert!(group.visible().is_empty());
+        // Closed is hidden, not gone: an edit already in flight still finds it.
+        assert!(group.find(PointId::new(2)).is_some());
+
+        assert!(group.toggle(), "the switch is on now");
+        assert_eq!(group.visible().len(), 1);
+        assert_eq!(group.visible()[0].id, PointId::new(2));
+
+        // `Tab` turns to the next group of points, and the colour with it.
+        assert!(group.cycle_current());
+        assert_eq!(group.current, Index::new(1));
+        assert_eq!(group.visible()[0].id, PointId::new(3));
+        assert!(group.cycle_current(), "and round again");
+        assert_eq!(group.current, Index::new(0));
+
+        assert!(!group.toggle(), "and off again: the switch is still there");
+        assert!(group.visible().is_empty());
+
+        // A group with nothing in it has nothing to turn to, and no points.
+        let mut empty = Group::new(
+            PointId::new(4),
+            SchemaId::new(1),
+            R3::new(Vec3::ZERO),
+            Vec::<PointSet>::new(),
+        );
+        assert!(!empty.cycle_current());
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_switch_pick_id_says_which_point_it_opens() {
+        for id in [1, 2, 0x1234_5678, POINT_ID_MASK] {
+            let point = PointId::new(id);
+            assert_eq!(Hit::Point(point).pick_id(), id);
+            let switch = Hit::from_pick_id(Hit::Switch(point).pick_id());
+            assert_eq!(switch, Hit::Switch(point));
+            assert_eq!(switch.point(), point);
+            assert!(switch.is_switch());
+            assert_eq!(
+                Hit::from_pick_id(Hit::Point(point).pick_id()),
+                Hit::Point(point),
+                "a point's texel never reads as its switch"
+            );
+        }
     }
 }

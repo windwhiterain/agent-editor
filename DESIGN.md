@@ -2,7 +2,7 @@
 
 状态：已实现。`SPEC.md` 仍是唯一需求来源，本文件不修改它。
 
-> 后续模型修正：`DataEnum` 的每个 variant 自带独立 context（R3 使用 `Isometry`，SO3 使用 `SO3`），group 只持有世界空间 position。Skeleton 的 rest/current isometry 已移到下游 host，editor 不再假设同一 group 的 controller 共享 orientation。下文关于旧 transform-tree 数据归属的描述属于初始迁移方案。
+> 后续模型修正：`DataEnum` 的每个 variant 自带独立 context（R3 使用 `Isometry`，SO3 使用 `SO3`），point 只持有世界空间 position。Skeleton 的 rest/current isometry 已移到下游 host，editor 不再假设同一 point 的 controller 共享 orientation。下文关于旧 transform-tree 数据归属的描述属于初始迁移方案。
 
 ## 1. 目标
 
@@ -23,7 +23,7 @@
 | `src/picking.rs` | `IdTarget::pick`：wgpu `copy_texture_to_buffer` + `map_async` | 回读在 editor |
 | `src/ipc.rs` | `DaemonLink` | 属于宿主侧 |
 | `examples/ipc_iso_transform_tree.rs` | 为了拾取，进程里另建一个 `WgpuRenderer` | host 进程被迫持有 GPU |
-| `examples/iso_transform_tree.rs` | `visit_group` / `render_r3` / `render_so3` / `twist_color` | 下游在实现 editor 的渲染逻辑 |
+| `examples/iso_transform_tree.rs` | `visit_point` / `render_r3` / `render_so3` / `twist_color` | 下游在实现 editor 的渲染逻辑 |
 
 `src/controller.rs`、`src/isometry.rs`、`src/camera.rs`、`src/input.rs`、`src/geometry.rs` 已经是纯代码，保持不变或只做小改。
 
@@ -47,7 +47,7 @@ editor 内部仍保留语义形状 IR（点 / 线 / 环 / 弧），用来生成�
 
 ### 3.2 相机归下游
 
-editor 不再拥有相机。每帧由下游给出 `View { width, height, view_projection }`，editor 用它做两件事：写自己的相机 uniform；把屏幕 delta 换算到 group 坐标系。
+editor 不再拥有相机。每帧由下游给出 `View { width, height, view_projection }`，editor 用它做两件事：写自己的相机 uniform；把屏幕 delta 换算到 point 坐标系。
 
 对标准 RH 透视投影（投影矩阵第 3 行为 `(0, 0, -1, 0)`），editor 从 `view_projection`（记作 `VP`，行用 glam 的 `Mat4::row(i)`）推出：
 
@@ -60,7 +60,7 @@ editor 不再拥有相机。每帧由下游给出 `View { width, height, view_pr
 
 ### 3.3 gizmo 逻辑搬进 editor
 
-`visit_group` / `render_r3` / `render_so3` / `twist_color` 从 example 搬进 `agent-editor::gizmo`，尺寸常量收进 `GizmoStyle`（默认值就是现在���常量）：
+`visit_point` / `render_r3` / `render_so3` / `twist_color` 从 example 搬进 `agent-editor::gizmo`，尺寸常量收进 `GizmoStyle`（默认值就是现在���常量）：
 
 ```rust
 pub struct GizmoStyle {
@@ -86,9 +86,9 @@ pub struct GizmoStyle {
 ### 3.4 拾取：editor 发查询，下游只回读
 
 - **机制**（下游）：把 layer 的 ID pass 渲进 layer 的 ID 纹理；按请求回读一块矩形，返回原始 RGBA8 字节。
-- **逻辑**（editor）：ID 编码（`u32` 小端字节 / 255，清零表示"无 group"）、核半径（`round(pick_radius · height / reference_height)`）、"核内最近非零"的搜索。
+- **逻辑**（editor）：ID 编码（`u32` 小端字节 / 255，清零表示"这里什么也没有"）、核半径（`round(pick_radius · height / reference_height)`）、"核内最近非零"的搜索。
 
-下游不知道什么是 group、什么是 ID。
+下游不知道什么是 point、什么是开关、什么是 ID。
 
 ## 4. 协议定义
 
@@ -226,10 +226,10 @@ impl LayerMount {
 editor 侧对外接口：
 
 ```rust
-pub struct Editor { /* groups、schemas、interaction、style、namespace、pending_pick、frame */ }
+pub struct Editor { /* points、schemas、interaction、style、namespace、pending_pick、frame */ }
 
 impl Editor {
-    pub fn new(schemas: BTreeMap<SchemaId, GroupSchema>) -> Self;
+    pub fn new(schemas: BTreeMap<SchemaId, Schema>) -> Self;
     pub fn with_namespace(self, namespace: u32) -> Self;
     pub fn program(&self) -> LayerProgram;
     pub fn layer_frame(&mut self, view: &View) -> LayerFrame;
@@ -325,6 +325,40 @@ agent-editor-host/            参考宿主；依赖 agent-renderer、-viewport�
 
 不在这次改动里：
 
-- 状态归属不变：`Group` 树和"controller data 如何写入 transform"的策略仍由下游决定，editor 只输出变化后的 data。
+- 状态归属不变：`Point` 树和"controller data 如何写入 transform"的策略仍由下游决定，editor 只输出变化后的 data；开关的 `open` 是 editor 自己的状态，下游从树上读。
 - `InputEvent` 词汇不变。
 - 不做 MRT（color 与 ID 合成一个 pass）。
+
+## 12. Point 与 Group：group 是自己的节点
+
+原来的 `Group` 改名为 `Point`（一个 world position、一串 controller、一个 `current_controller`、一棵 `children`、一个 `handle`），新的 `Group` 是完全独立的东西：
+
+```rust
+pub struct Group {
+    pub id: PointId,
+    pub schema: SchemaId,
+    pub position: R3,
+    pub open: bool,
+    pub sets: Vec<PointSet>,   // 多组 points
+    pub current: Index,
+}
+pub struct PointSet { pub points: Vec<Point> }
+```
+
+- 它不挂在任何 point 上：`Editor::set_groups` 收一串 group，和点树并列。一个 group 是“一个地方 + 一个 bool + 若干组 points”。
+- `open` 是开关，也是它唯一的 bool：关着时当前那组 points 不画不拾取，打开才出现（`Group::visible()`）。
+- `sets` 是多组 points，`current` 是当前那组；`Tab` 在开关上转下一组，开关的颜色取 `schema.color(current)` —— 换组就是换颜色。
+- `Point.handle = false` 是“只给数据”的点：在树上、`find` 得到，但什么都不画、也没有拾取 ID（骨架的关节就是这样，它的编辑全在它上面的 group 里）。
+- 一组 points 也可以先建空、之后再填（下游可能只知道“这个关节有关键点”，不知道它们在哪儿，直到有人要看）。空 group 照样画开关，所以能再关上。
+- `find` / `find_mut` 穿过所有 group 的所有 set 找点，开着关着都找得到：已经开始的拖动不能因为开关被关掉就找不到目标。
+
+### 开关画在哪儿、怎么点
+
+- 开关画在 **group 自己的 `position`** 上（不偏一个像素）：关着是一个实心小圆点（`switch_radius`，4.5 px），打开是绕着那里的一圈环（`switch_ring` 9 px、宽 `switch_ring_width` 2 px），snap 到开关时再加一圈白描边。颜色是 `schema.color(current)`。环心留空是有意的：一个点正好站在 group 的位置上时（当前时刻的 key 点就是这样），它在环里看得见、也点得到（拾取核 4 px）。
+- 两种形状都是已有的图元（`handle` 与 `ring`），以 group 的世界位置为锚点，所以开关永远在 group 说的那个地方，不随相机、缩放或角度偏移；shape buffer 也不会因为转视角重传。
+- 拾取：开关的 ID 是 group 的，占拾取空间的最高位（`Hit::Switch`，`SWITCH_BASE = 0x8000_0000`），一个像素自己就能说明点中的是 point 还是某个 group 的开关。下游的 point id 必须低于 `SWITCH_BASE`。
+- 交互：左键按在开关上只做一件事——`Group::open` 取反，不抓拖动；`Tab` 在开关上转下一组 points，在 point 上转 controller。
+
+### 下游怎么跟上
+
+开关是 editor 的状态，下游从树上读：`Editor::open_groups()` 列出开着的 group 的 id。`agent-animation` 就是这么做的——每个关节一个 group（id 就是该关节的 point id，位置也是），里面一组 points 放它在曲线上的 key 点；关节自己的 point 是 `handle = false` 的纯数据，所以屏幕上每个关节只有一个开关。`Character::refresh_editor` 读开关、把 `curve_joint` 指过去、再把点树和 group 一起重写。

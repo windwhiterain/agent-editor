@@ -14,26 +14,57 @@ A general graphics editor for both agent and human.
   - context: `C`
   - edited: `E`
 
+### Point
+- schema: SchemaId
+- position: R3
+- controllers: Controller[]
+- current_controller: Index
+- handle: bool
+- children: Point[]
+
+A point is a handle: a disc at its position, picked, dragged, `Tab`bed through its
+controllers. `handle = false` makes it data only — in the tree and found by id, drawn
+and picked by nothing.
+
+### Schema
+- colors: Color[]
+
+One colour per thing a node turns to with `Tab`: a point's controllers, a group's
+groups of points.
+
 ### Group
 - schema: SchemaId
 - position: R3
-- cotrollers: Cotroller[]
-- currernt_controller: Index
+- open: bool
+- sets: PointSet[]
+- current: Index
 
-### GroupSchema
-- colors: Color[]
+A group is a node of its own, independent of any point: a place, a switch, and the
+groups of points behind that switch.
+
+### PointSet
+- points: Point[]
 
 ### Flow
-- render point at each group's position. 
-- mouse snap to nearest groups via id texture search for O(1) complexity.
-- outline the snaped group's point.
-- Tab: switch snaped group's current_controller.
-- render the group's point with schema color for current_controller. 
+- render a point at each point's position.
+- mouse snap to the nearest handle or switch via id texture search, O(1) in the number
+  of nodes.
+- outline the snapped point.
+- render the point with its schema's colour for current_controller.
+- a group's switch is drawn at the group's position, in the schema colour of the group of
+  points it is current on: a dot while the group is closed, a ring around it while it is
+  open. A press on the switch flips `open` and grabs nothing.
+- the points of the current group are drawn, picked and dragged only while `open`: they
+  are ordinary points of the frame, handles of their own.
+- Tab on a point: its next controller. Tab on a switch: its next group of points — and so
+  its next colour.
+- a switch's pick id is the group's, at or above `SWITCH_BASE` (0x8000_0000); a point's id
+  must stay below it.
 
 ## `DataEnum{C: Type, E: Type}`
 
-current_controller in snaped group will be:
-- rendered according to its data at group's position.
+current_controller in the snapped point will be:
+- rendered according to its data at the point's position.
 - mouse drag will mutate its edited data.
 
 ### `C` = Frame, `E` = R3
@@ -49,7 +80,7 @@ data render:
 - key Q/W/E held: rails along the x/y/z images `C.linear`.
 
 data control:
-- transform mouse drag screen delta to world at group's position.
+- transform mouse drag screen delta to world at the point's position.
 - `E += C.linear⁻¹ · delta`.
 - key Q/W/E: constraint delta to only x/y/z axis in `C`, can combine multiple axis.
 
@@ -71,7 +102,7 @@ data render:
 - colored from red(+), white(0), blue(-) by twist.
 
 data control:
-- transform mouse drag screen delta to world at group's position, then into the joint's own space
+- transform mouse drag screen delta to world at the point's position, then into the joint's own space
   through `(C.linear · E)⁻¹`.
 - no key: move the unit end point of swing towards delta.
 - key Q: twist towards delta. 

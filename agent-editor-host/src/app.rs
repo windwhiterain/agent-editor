@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use agent_editor::{
-    Color, Controller, DataEnum, Editor, Frame, Group, GroupId, GroupSchema, InputEvent, Isometry,
-    Key, OrbitCamera, R3, SO3, SO3Context, SchemaId, View,
+    Color, Controller, DataEnum, Editor, Frame, InputEvent, Isometry, Key, OrbitCamera, Point,
+    PointId, R3, SO3, SO3Context, Schema, SchemaId, View,
 };
 use agent_renderer::{
     ColorAttachment, Graph, LoadOp, Pass, RenderError, Resources, Target, WgpuRenderer,
@@ -38,8 +38,7 @@ pub struct IsoTreeApp {
 
 impl IsoTreeApp {
     pub fn new(smoke: bool, trace: bool) -> Self {
-        let schemas =
-            BTreeMap::from([(SCHEMA_ID, GroupSchema::new([Color::ORANGE, Color::PURPLE]))]);
+        let schemas = BTreeMap::from([(SCHEMA_ID, Schema::new([Color::ORANGE, Color::PURPLE]))]);
         let bones = sample_bones();
         let mut editor = Editor::new(schemas).with_namespace(1);
         editor.set_root(editor_tree(&bones));
@@ -144,7 +143,10 @@ impl IsoTreeApp {
             eprintln!("pick {region:?} -> {:?}", self.editor.interaction().snapped);
         }
         if self.smoke && !self.smoke_checked {
-            let expected = self.editor.root().map(|root| root.id);
+            let expected = self
+                .editor
+                .root()
+                .map(|root| agent_editor::Hit::Point(root.id));
             if self.editor.interaction().snapped != expected {
                 panic!(
                     "smoke ID pick returned {:?}, expected {expected:?}",
@@ -152,7 +154,10 @@ impl IsoTreeApp {
                 );
             }
             self.smoke_checked = true;
-            println!("smoke: ID texture picked group {}", expected.unwrap().0);
+            println!(
+                "smoke: ID texture picked point {}",
+                expected.unwrap().point().0
+            );
         }
     }
 
@@ -275,7 +280,7 @@ impl ViewportApp for IsoTreeApp {
 /// receives world positions and per-controller contexts derived from them.
 #[derive(Clone, Debug)]
 struct Bone {
-    id: GroupId,
+    id: PointId,
     parent: Option<usize>,
     rest: Isometry,
     current: Isometry,
@@ -289,13 +294,13 @@ fn sample_bones() -> Vec<Bone> {
     };
     vec![
         Bone {
-            id: GroupId::new(1),
+            id: PointId::new(1),
             parent: None,
             rest: root_rest,
             current: root_rest,
         },
         Bone {
-            id: GroupId::new(2),
+            id: PointId::new(2),
             parent: Some(0),
             rest: child_rest,
             current: child_rest.then(Isometry::from_rotation(Quat::from_axis_angle(Vec3::Z, 0.6))),
@@ -303,12 +308,12 @@ fn sample_bones() -> Vec<Bone> {
     ]
 }
 
-fn editor_tree(bones: &[Bone]) -> Group {
-    fn build(bones: &[Bone], index: usize, parent: Isometry, parent_rest: Isometry) -> Group {
+fn editor_tree(bones: &[Bone]) -> Point {
+    fn build(bones: &[Bone], index: usize, parent: Isometry, parent_rest: Isometry) -> Point {
         let bone = &bones[index];
         let current = parent.then(bone.current);
         let rest = parent_rest.then(bone.rest);
-        let mut group = Group::new(
+        let mut point = Point::new(
             bone.id,
             SCHEMA_ID,
             R3::new(current.translation),
@@ -323,21 +328,21 @@ fn editor_tree(bones: &[Bone]) -> Group {
                 ),
             ],
         );
-        group.current_controller = agent_editor::Index::new(1);
+        point.current_controller = agent_editor::Index::new(1);
         for (child_index, child) in bones.iter().enumerate() {
             if child.parent == Some(index) {
-                group = group.with_child(build(bones, child_index, current, rest));
+                point = point.with_child(build(bones, child_index, current, rest));
             }
         }
-        group
+        point
     }
     build(bones, 0, Isometry::identity(), Isometry::identity())
 }
 
-fn apply_bones_from_editor(bones: &mut [Bone], root: Option<&Group>) {
-    fn apply(bones: &mut [Bone], group: &Group, parent: Isometry) {
-        if let Some(bone) = bones.iter_mut().find(|bone| bone.id == group.id) {
-            for controller in &group.controllers {
+fn apply_bones_from_editor(bones: &mut [Bone], root: Option<&Point>) {
+    fn apply(bones: &mut [Bone], point: &Point, parent: Isometry) {
+        if let Some(bone) = bones.iter_mut().find(|bone| bone.id == point.id) {
+            for controller in &point.controllers {
                 match controller.data {
                     DataEnum::R3 { data, .. } => bone.current.translation = data.translation,
                     // SO3 edited data is the joint's own rotation relative to
@@ -348,7 +353,7 @@ fn apply_bones_from_editor(bones: &mut [Bone], root: Option<&Group>) {
                 }
             }
             let current = parent.then(bone.current);
-            for child in &group.children {
+            for child in &point.children {
                 apply(bones, child, current);
             }
         }
@@ -358,15 +363,15 @@ fn apply_bones_from_editor(bones: &mut [Bone], root: Option<&Group>) {
     }
 }
 
-fn sync_editor(root: Option<&mut Group>, bones: &[Bone]) {
-    fn sync(group: &mut Group, bones: &[Bone], parent: Isometry, parent_rest: Isometry) {
-        let Some(bone) = bones.iter().find(|bone| bone.id == group.id) else {
+fn sync_editor(root: Option<&mut Point>, bones: &[Bone]) {
+    fn sync(point: &mut Point, bones: &[Bone], parent: Isometry, parent_rest: Isometry) {
+        let Some(bone) = bones.iter().find(|bone| bone.id == point.id) else {
             return;
         };
         let current = parent.then(bone.current);
         let rest = parent_rest.then(bone.rest);
-        group.position = R3::new(current.translation);
-        for controller in &mut group.controllers {
+        point.position = R3::new(current.translation);
+        for controller in &mut point.controllers {
             match &mut controller.data {
                 DataEnum::R3 { context, data } => {
                     *context = Frame::from_isometry(parent);
@@ -379,7 +384,7 @@ fn sync_editor(root: Option<&mut Group>, bones: &[Bone]) {
                 }
             }
         }
-        for child in &mut group.children {
+        for child in &mut point.children {
             sync(child, bones, current, rest);
         }
     }
@@ -398,7 +403,7 @@ mod tests {
         let rests = bones.iter().map(|bone| bone.rest).collect::<Vec<_>>();
         let mut editor = Editor::new(BTreeMap::from([(
             SCHEMA_ID,
-            GroupSchema::new([Color::ORANGE, Color::PURPLE]),
+            Schema::new([Color::ORANGE, Color::PURPLE]),
         )]));
         editor.set_root(editor_tree(&bones));
         let parent_rotation = bones[0].current.rotation;
@@ -440,7 +445,7 @@ mod tests {
         let bones = sample_bones();
         let mut editor = Editor::new(BTreeMap::from([(
             SCHEMA_ID,
-            GroupSchema::new([Color::ORANGE, Color::PURPLE]),
+            Schema::new([Color::ORANGE, Color::PURPLE]),
         )]));
         editor.set_root(editor_tree(&bones));
         let root = editor.root().unwrap();

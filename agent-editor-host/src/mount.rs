@@ -55,7 +55,7 @@ impl LayerMount {
             // A buffer that is already registered with the same usage and length is
             // the same GPU buffer: rewrite its contents instead of replacing its
             // identity, so the backend uploads bytes into the buffer it holds and
-            // every bind group naming it stays valid. Only a first registration or a
+            // every bind point naming it stays valid. Only a first registration or a
             // structural change (usage or length) goes through `insert_buffer`.
             let rewritten = resources.buffer(update.buffer).is_ok_and(|existing| {
                 existing.usage == usage && existing.bytes.len() == update.bytes.len()
@@ -116,15 +116,15 @@ impl LayerMount {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_editor::{Editor, Group, GroupId, GroupSchema, R3, SchemaId, View};
+    use agent_editor::{Editor, Point, PointId, R3, Schema, SchemaId, View};
     use std::collections::BTreeMap;
 
     #[test]
     fn mount_applies_only_changed_revisions() {
-        let schemas = BTreeMap::from([(SchemaId::new(1), GroupSchema::new(Vec::new()))]);
+        let schemas = BTreeMap::from([(SchemaId::new(1), Schema::new(Vec::new()))]);
         let mut editor = Editor::new(schemas);
-        editor.set_root(Group::new(
-            GroupId::new(1),
+        editor.set_root(Point::new(
+            PointId::new(1),
             SchemaId::new(1),
             R3::new(glam::Vec3::ZERO),
             Vec::new(),
@@ -154,16 +154,16 @@ mod tests {
         assert_eq!(resources.buffers().count(), 2);
     }
 
-    fn editor_with(root: Group) -> Editor {
-        let schemas = BTreeMap::from([(SchemaId::new(1), GroupSchema::new(Vec::new()))]);
+    fn editor_with(root: Point) -> Editor {
+        let schemas = BTreeMap::from([(SchemaId::new(1), Schema::new(Vec::new()))]);
         let mut editor = Editor::new(schemas);
         editor.set_root(root);
         editor
     }
 
-    fn group_at(x: f32) -> Group {
-        Group::new(
-            GroupId::new(1),
+    fn point_at(x: f32) -> Point {
+        Point::new(
+            PointId::new(1),
             SchemaId::new(1),
             R3::new(glam::Vec3::new(x, 0.0, 0.0)),
             Vec::new(),
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn a_redrawn_shape_buffer_keeps_its_version() {
-        let mut editor = editor_with(group_at(0.0));
+        let mut editor = editor_with(point_at(0.0));
         let mut mount = LayerMount::new(editor.program());
         let mut resources = Resources::default();
         let shape = agent_editor::layer::shape_buffer(editor.namespace());
@@ -199,7 +199,7 @@ mod tests {
 
         // A moved gizmo is the same amount of geometry with different bytes, which
         // is exactly the per-frame playback case: the identity must survive.
-        editor.set_root(group_at(2.0));
+        editor.set_root(point_at(2.0));
         let moved = editor.layer_frame(view());
         let update = moved
             .buffers
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn a_longer_shape_buffer_gets_a_new_version() {
-        let mut editor = editor_with(group_at(0.0));
+        let mut editor = editor_with(point_at(0.0));
         let mut mount = LayerMount::new(editor.program());
         let mut resources = Resources::default();
         let shape = agent_editor::layer::shape_buffer(editor.namespace());
@@ -237,13 +237,13 @@ mod tests {
         mount.apply(&first, &mut resources);
         let registered = resources.buffer(shape).expect("shape buffer").clone();
 
-        let child = Group::new(
-            GroupId::new(2),
+        let child = Point::new(
+            PointId::new(2),
             SchemaId::new(1),
             R3::new(glam::Vec3::new(0.0, 1.0, 0.0)),
             Vec::new(),
         );
-        editor.set_root(group_at(0.0).with_child(child));
+        editor.set_root(point_at(0.0).with_child(child));
         let grown = editor.layer_frame(view());
         let update = grown
             .buffers

@@ -3,7 +3,7 @@
 use glam::{Mat3, Quat, Vec3};
 
 use crate::camera::CameraMath;
-use crate::controller::{AxisConstraint, DataEnum, Group};
+use crate::controller::{AxisConstraint, DataEnum, Hit, Point, PointId};
 use crate::isometry::Isometry;
 use crate::picking::nearest_in_region;
 use crate::protocol::{PickQuery, PickRegion};
@@ -267,18 +267,18 @@ pub fn apply_controller_drag(
     }
 }
 
-/// Applies one drag step to a group's current controller.
+/// Applies one drag step to a point's current controller.
 ///
 /// `frame` must already be expressed in the current controller's context.
-/// Each controller owns that context, so controllers on one group may use
-/// unrelated orientations. Returns `false` when the group has no controller.
-pub fn apply_group_drag(
-    group: &mut Group,
+/// Each controller owns that context, so controllers on one point may use
+/// unrelated orientations. Returns `false` when the point has no controller.
+pub fn apply_point_drag(
+    point: &mut Point,
     frame: FrameDelta,
     axes: AxisConstraint,
     rotation_amount: f32,
 ) -> bool {
-    let Some(controller) = group.current_controller_mut() else {
+    let Some(controller) = point.current_controller_mut() else {
         return false;
     };
     apply_controller_drag(
@@ -293,10 +293,14 @@ pub fn apply_group_drag(
 
 /// Window-independent interaction state. Picking and tree mutation remain app
 /// policy; this type only tracks selection, drag ownership, and Q/W/E state.
+///
+/// What is snapped is a [`Hit`]: a point — which drags and cycles controllers —
+/// or the switch beside one, which is pressed to turn its group over and grabs
+/// nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Interaction {
-    pub snapped: Option<crate::controller::GroupId>,
-    pub dragging: Option<crate::controller::GroupId>,
+    pub snapped: Option<Hit>,
+    pub dragging: Option<PointId>,
     pub axes: AxisConstraint,
     pub orbiting: bool,
     /// Pick request awaiting raw texels from the downstream renderer.
@@ -318,24 +322,31 @@ impl Interaction {
         let Some(query) = self.pending_pick.take() else {
             return;
         };
-        let picked = nearest_in_region(region, query.x, query.y, query.radius)
-            .map(crate::controller::GroupId::new);
+        let picked =
+            nearest_in_region(region, query.x, query.y, query.radius).map(Hit::from_pick_id);
         self.set_snapped(picked);
     }
 
-    pub fn set_snapped(&mut self, id: Option<crate::controller::GroupId>) {
-        self.snapped = id;
-        if self.dragging.is_some() && self.dragging != id {
+    pub fn set_snapped(&mut self, hit: Option<Hit>) {
+        self.snapped = hit;
+        let point = hit.map(Hit::point);
+        if self.dragging.is_some() && self.dragging != point {
             self.dragging = None;
         }
     }
 
+    /// Whether what is snapped can be dragged: a switch cannot.
+    pub fn snapped_point(&self) -> Option<PointId> {
+        self.snapped.filter(|hit| !hit.is_switch()).map(Hit::point)
+    }
+
     pub fn begin_drag(&mut self) -> bool {
-        if self.snapped.is_some() {
-            self.dragging = self.snapped;
-            true
-        } else {
-            false
+        match self.snapped {
+            Some(Hit::Point(id)) => {
+                self.dragging = Some(id);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -372,7 +383,7 @@ impl Interaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller::{Controller, GroupId, R3, SO3, SO3Context, SchemaId};
+    use crate::controller::{Controller, PointId, R3, SO3, SO3Context, SchemaId};
     use crate::isometry::Frame;
 
     fn frame(delta: Vec3, forward: Vec3, perspective: Vec3) -> FrameDelta {
@@ -385,13 +396,28 @@ mod tests {
 
     #[test]
     fn interaction_keeps_drag_target_until_release() {
-        let id = GroupId::new(4);
+        let id = PointId::new(4);
         let mut interaction = Interaction::default();
-        interaction.set_snapped(Some(id));
+        interaction.set_snapped(Some(Hit::Point(id)));
         assert!(interaction.begin_drag());
         assert_eq!(interaction.dragging, Some(id));
         interaction.set_snapped(None);
         assert_eq!(interaction.dragging, None);
+    }
+
+    #[test]
+    fn a_switch_is_snapped_but_never_dragged() {
+        let id = PointId::new(4);
+        let mut interaction = Interaction::default();
+        interaction.set_snapped(Some(Hit::Switch(id)));
+        assert_eq!(interaction.snapped, Some(Hit::Switch(id)));
+        assert!(!interaction.begin_drag());
+        assert_eq!(interaction.dragging, None);
+        assert_eq!(interaction.snapped_point(), None);
+        // A point of the same id still drags: the hit, not the id, decides.
+        interaction.set_snapped(Some(Hit::Point(id)));
+        assert_eq!(interaction.snapped_point(), Some(id));
+        assert!(interaction.begin_drag());
     }
 
     #[test]
@@ -408,20 +434,20 @@ mod tests {
     }
 
     #[test]
-    fn group_drag_keeps_r3_data_in_the_supplied_parent_frame() {
-        let mut group = Group::new(
-            GroupId::new(1),
+    fn point_drag_keeps_r3_data_in_the_supplied_parent_frame() {
+        let mut point = Point::new(
+            PointId::new(1),
             SchemaId::new(1),
             R3::new(Vec3::ZERO),
             vec![Controller::r3(Frame::identity(), R3::new(Vec3::ZERO))],
         );
-        assert!(apply_group_drag(
-            &mut group,
+        assert!(apply_point_drag(
+            &mut point,
             frame(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec3::ZERO),
             AxisConstraint::X,
             0.2
         ));
-        let translation = group
+        let translation = point
             .current_controller()
             .unwrap()
             .data
