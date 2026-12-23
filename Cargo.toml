@@ -9,7 +9,7 @@ members = ["agent-editor-host"]
 resolver = "3"
 
 [dependencies]
-agent-renderer-core = { path = "C:/resource/agent-renderer/crates/agent-renderer-core" }
+agent-renderer-core = { path = "../agent-renderer/crates/agent-renderer-core" }
 glam = "0.30"
 serde = { version = "1", features = ["derive"] }
 
