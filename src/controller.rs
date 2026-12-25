@@ -179,6 +179,85 @@ impl R3 {
     }
 }
 
+/// The interval an R1 controller's value lives in — the one thing an R1
+/// context has to say.
+///
+/// The interval is what the gizmo draws its clock over: the whole interval is
+/// one turn of the dial, `min` at twelve o'clock, turning clockwise as the
+/// value rises. It is also what the value is kept inside: a drag cannot leave
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct R1Context {
+    pub min: f32,
+    pub max: f32,
+}
+
+impl R1Context {
+    pub const fn new(min: f32, max: f32) -> Self {
+        Self { min, max }
+    }
+
+    /// `value` kept inside the interval.
+    ///
+    /// An interval turned inside out (`max < min`) is a single point at `min`;
+    /// a bound that is not finite is no interval at all, and leaves the value
+    /// where it is rather than turning it into a NaN.
+    pub fn clamp(&self, value: f32) -> f32 {
+        if !self.min.is_finite() || !self.max.is_finite() {
+            return value;
+        }
+        if self.max < self.min {
+            return self.min;
+        }
+        value.clamp(self.min, self.max)
+    }
+
+    /// Where `value` sits in the interval: `0` at `min`, `1` at `max`, and
+    /// held at the nearer end outside it. An empty or non-finite interval, or
+    /// a value that is not a number, reads as `0`.
+    pub fn fraction(&self, value: f32) -> f32 {
+        let span = self.max - self.min;
+        if !value.is_finite() || !span.is_finite() || span <= 0.0 {
+            return 0.0;
+        }
+        ((value - self.min) / span).clamp(0.0, 1.0)
+    }
+
+    /// The length of the interval, or `0` where it is empty or not finite.
+    pub fn span(&self) -> f32 {
+        let span = self.max - self.min;
+        if span.is_finite() && span > 0.0 {
+            span
+        } else {
+            0.0
+        }
+    }
+}
+
+/// R1 controller data: one real number in its context's interval.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct R1 {
+    pub value: f32,
+}
+
+impl R1 {
+    pub const fn new(value: f32) -> Self {
+        Self { value }
+    }
+
+    /// Adds `amount` to the value, kept inside the context's interval.
+    ///
+    /// `amount` is in the value's own units — the input layer turns a cursor's
+    /// vertical travel into it — so a drag that is not a number changes
+    /// nothing rather than poisoning the value.
+    pub fn drag(&mut self, context: &R1Context, amount: f32) {
+        let moved = self.value + amount;
+        if moved.is_finite() {
+            self.value = context.clamp(moved);
+        }
+    }
+}
+
 /// Swing-twist decomposition of an SO3 rotation around the local Z axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwingTwist {
@@ -393,11 +472,13 @@ impl SO3Context {
 /// A controller variant together with the context its edited data lives in.
 ///
 /// R3 data is a translation in an isometry context. SO3 data is an absolute
-/// rotation whose swing-twist decomposition is taken in its SO3 context.
+/// rotation whose swing-twist decomposition is taken in its SO3 context. R1
+/// data is one real number in an interval.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DataEnum {
     R3 { context: Frame, data: R3 },
     SO3 { context: SO3Context, data: SO3 },
+    R1 { context: R1Context, data: R1 },
 }
 
 impl DataEnum {
@@ -409,42 +490,63 @@ impl DataEnum {
         Self::SO3 { context, data }
     }
 
-    /// The frame the edited data is read in — the one thing both variants have.
+    pub const fn r1(context: R1Context, data: R1) -> Self {
+        Self::R1 { context, data }
+    }
+
+    /// The frame the edited data is read in.
     ///
     /// An SO3's data is a rotation, so only its frame's linear part and its
-    /// axis are used; the origin is the group's own world position.
+    /// axis are used; the origin is the group's own world position. An R1's
+    /// data is a number, which is read in no frame at all: identity is what a
+    /// caller that has to have one gets.
     pub fn frame(&self) -> Frame {
         match self {
             Self::R3 { context, .. } => *context,
             Self::SO3 { context, .. } => Frame::new(Vec3::ZERO, context.linear),
+            Self::R1 { .. } => Frame::identity(),
         }
     }
 
     pub fn as_r3(&self) -> Option<&R3> {
         match self {
             Self::R3 { data, .. } => Some(data),
-            Self::SO3 { .. } => None,
+            Self::SO3 { .. } | Self::R1 { .. } => None,
         }
     }
 
     pub fn as_r3_mut(&mut self) -> Option<&mut R3> {
         match self {
             Self::R3 { data, .. } => Some(data),
-            Self::SO3 { .. } => None,
+            Self::SO3 { .. } | Self::R1 { .. } => None,
         }
     }
 
     pub fn as_so3(&self) -> Option<&SO3> {
         match self {
-            Self::R3 { .. } => None,
             Self::SO3 { data, .. } => Some(data),
+            Self::R3 { .. } | Self::R1 { .. } => None,
         }
     }
 
     pub fn as_so3_mut(&mut self) -> Option<&mut SO3> {
         match self {
-            Self::R3 { .. } => None,
             Self::SO3 { data, .. } => Some(data),
+            Self::R3 { .. } | Self::R1 { .. } => None,
+        }
+    }
+
+    pub fn as_r1(&self) -> Option<&R1> {
+        match self {
+            Self::R1 { data, .. } => Some(data),
+            Self::R3 { .. } | Self::SO3 { .. } => None,
+        }
+    }
+
+    pub fn as_r1_mut(&mut self) -> Option<&mut R1> {
+        match self {
+            Self::R1 { data, .. } => Some(data),
+            Self::R3 { .. } | Self::SO3 { .. } => None,
         }
     }
 }
@@ -466,6 +568,10 @@ impl Controller {
 
     pub const fn so3(context: SO3Context, data: SO3) -> Self {
         Self::new(DataEnum::so3(context, data))
+    }
+
+    pub const fn r1(context: R1Context, data: R1) -> Self {
+        Self::new(DataEnum::r1(context, data))
     }
 }
 
@@ -772,6 +878,41 @@ mod tests {
             Quat::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2),
         );
         assert!((data.translation - Vec3::new(0.0, 1.0, 0.0)).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn r1_stays_inside_its_interval() {
+        let context = R1Context::new(-2.0, 3.0);
+        let mut data = R1::new(0.0);
+        data.drag(&context, 1.5);
+        assert_eq!(data.value, 1.5);
+        data.drag(&context, 10.0);
+        assert_eq!(data.value, 3.0, "the top of the interval");
+        data.drag(&context, -10.0);
+        assert_eq!(data.value, -2.0, "the bottom of the interval");
+        data.drag(&context, f32::NAN);
+        assert_eq!(data.value, -2.0, "a drag that is not a number");
+    }
+
+    #[test]
+    fn an_r1_interval_reads_as_a_fraction() {
+        let context = R1Context::new(10.0, 20.0);
+        assert_eq!(context.fraction(10.0), 0.0);
+        assert_eq!(context.fraction(15.0), 0.5);
+        assert_eq!(context.fraction(20.0), 1.0);
+        assert_eq!(context.fraction(25.0), 1.0, "held at the nearer end");
+        assert_eq!(context.fraction(5.0), 0.0, "held at the nearer end");
+        assert_eq!(context.fraction(f32::NAN), 0.0);
+        assert_eq!(context.span(), 10.0);
+        // An interval with no length has no fraction, and is one point.
+        let point = R1Context::new(4.0, 4.0);
+        assert_eq!(point.fraction(4.0), 0.0);
+        assert_eq!(point.span(), 0.0);
+        assert_eq!(point.clamp(9.0), 4.0);
+        // Turned inside out it is one point too; a bound that is not finite is
+        // no interval, and leaves the value alone.
+        assert_eq!(R1Context::new(5.0, 1.0).clamp(3.0), 5.0);
+        assert_eq!(R1Context::new(f32::NAN, 1.0).clamp(3.0), 3.0);
     }
 
     #[test]

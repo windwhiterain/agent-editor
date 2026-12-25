@@ -11,6 +11,7 @@ use crate::input::{
 };
 use crate::layer;
 use crate::protocol::{BufferUpdate, LayerFrame, LayerProgram, PickRegion, TextureUpdate, View};
+use glam::Mat3;
 
 /// Owns controller trees, groups, schemas, interaction state, and layer
 /// production.
@@ -143,7 +144,7 @@ impl Editor {
             self.interaction.snapped,
             self.interaction.dragging.is_some(),
             self.interaction.axes,
-            view.height,
+            view,
             self.style,
         );
         let geometry_changed = self.geometry.as_ref() != Some(&geometry);
@@ -366,6 +367,9 @@ impl Editor {
         let linear = match &controller.data {
             DataEnum::R3 { context, .. } => context.linear,
             DataEnum::SO3 { context, .. } => context.linear,
+            // A number is read in no frame: the cursor's own pixels are its
+            // drag, and `apply_point_drag` never looks at the frame.
+            DataEnum::R1 { .. } => Mat3::IDENTITY,
         };
         let frame = screen_delta_to_frame_at(
             ViewCamera::from_view(view),
@@ -376,8 +380,19 @@ impl Editor {
             view.height,
         );
         let rotation_amount = 1.0 - (-delta.dx.hypot(delta.dy) * 0.018).exp();
+        // How far a vertical drag has to travel to sweep an R1's whole
+        // interval: a pixel size, so it grows with the viewport like the rest.
+        let r1_sweep =
+            self.style.r1_sweep * view.height.max(1) as f32 / self.style.reference_height.max(1.0);
         if let Some(point) = find_point_mut(&mut self.root, &mut self.groups, id) {
-            apply_point_drag(point, frame, self.interaction.axes, rotation_amount);
+            apply_point_drag(
+                point,
+                frame,
+                delta,
+                self.interaction.axes,
+                rotation_amount,
+                r1_sweep,
+            );
         }
     }
 
@@ -430,7 +445,7 @@ mod tests {
     use glam::Mat3;
 
     use super::*;
-    use crate::controller::{Color, Controller, PointSet, R3, SO3, SO3Context};
+    use crate::controller::{Color, Controller, PointSet, R1, R1Context, R3, SO3, SO3Context};
     use crate::picking::encode_id_bytes;
     use glam::{Quat, Vec3};
 
@@ -626,6 +641,39 @@ mod tests {
             2 + 2 + 1 + 4,
             "two handles, the open switch's ring, and a handle and rim for each of the two points"
         );
+    }
+
+    #[test]
+    fn dragging_an_r1_point_moves_its_value_by_the_vertical_travel() {
+        let schemas = BTreeMap::from([(
+            SchemaId::new(1),
+            Schema::new([Color::ORANGE, Color::PURPLE]),
+        )]);
+        let point = Point::new(
+            PointId::new(1),
+            SchemaId::new(1),
+            R3::new(Vec3::ZERO),
+            vec![Controller::r1(R1Context::new(0.0, 100.0), R1::new(50.0))],
+        );
+        let mut editor = Editor::new(schemas);
+        editor.set_root(point);
+        let view = view();
+        editor
+            .interaction_mut()
+            .set_snapped(Some(Hit::Point(PointId::new(1))));
+        press(&mut editor, true);
+        // The first move only says where the cursor is; the second is the drag.
+        editor.on_input(InputEvent::CursorMoved { x: 300.0, y: 300.0 }, view);
+        editor.on_input(InputEvent::CursorMoved { x: 340.0, y: 276.0 }, view);
+        press(&mut editor, false);
+        // 24 pixels up is a tenth of the 240-pixel sweep, and so a tenth of the
+        // interval: the view is 720 high, the style's reference height.
+        let value = editor.root().expect("a root").controllers[0]
+            .data
+            .as_r1()
+            .expect("an R1")
+            .value;
+        assert!((value - 60.0).abs() < 1.0e-3, "{value}");
     }
 
     #[test]

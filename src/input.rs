@@ -234,18 +234,24 @@ fn axis_plane(
 /// Applies one drag step to controller data.
 ///
 /// `frame` is the SPEC's group-frame delta with the camera's view of that
-/// frame, and `axes` holds the held Q/W/E keys. `frame_rotation` is the
-/// group's rotation relative to the frame its data is stored in, which is the
-/// frame of the group's transform.
+/// frame, `screen` the cursor's own pixel delta, and `axes` holds the held
+/// Q/W/E keys. `frame_rotation` is the group's rotation relative to the frame
+/// its data is stored in, which is the frame of the group's transform.
+/// `r1_sweep` is the vertical travel, in pixels, that sweeps an R1's whole
+/// interval.
 ///
 /// R3 is constrained to the held axes. For SO3, no key swings and `Q`
-/// twists.
+/// twists. R1 is read in no frame and constrained to no axis: the cursor's
+/// own `drag.y` moves it — up for more — and `r1_sweep` pixels of it cover
+/// the whole interval.
 pub fn apply_controller_drag(
     data: &mut DataEnum,
     frame: FrameDelta,
+    screen: ScreenDelta,
     axes: AxisConstraint,
     rotation_amount: f32,
     frame_rotation: Quat,
+    r1_sweep: f32,
 ) {
     match data {
         DataEnum::R3 { data: r3, .. } => r3.drag(follow_cursor(frame, axes), axes, frame_rotation),
@@ -264,6 +270,12 @@ pub fn apply_controller_drag(
                 rotation_amount,
             );
         }
+        DataEnum::R1 { context, data: r1 } => {
+            // A number has no frame, so the frame delta means nothing to it:
+            // the cursor's own vertical travel is the drag. Screen `y` grows
+            // downwards, so dragging up raises the value.
+            r1.drag(context, -screen.dy * context.span() / r1_sweep.max(1.0));
+        }
     }
 }
 
@@ -271,12 +283,17 @@ pub fn apply_controller_drag(
 ///
 /// `frame` must already be expressed in the current controller's context.
 /// Each controller owns that context, so controllers on one point may use
-/// unrelated orientations. Returns `false` when the point has no controller.
+/// unrelated orientations. `screen` is the cursor's own pixel delta and
+/// `r1_sweep` the vertical travel that sweeps an R1's whole interval; see
+/// [`apply_controller_drag`]. Returns `false` when the point has no
+/// controller.
 pub fn apply_point_drag(
     point: &mut Point,
     frame: FrameDelta,
+    screen: ScreenDelta,
     axes: AxisConstraint,
     rotation_amount: f32,
+    r1_sweep: f32,
 ) -> bool {
     let Some(controller) = point.current_controller_mut() else {
         return false;
@@ -284,9 +301,11 @@ pub fn apply_point_drag(
     apply_controller_drag(
         &mut controller.data,
         frame,
+        screen,
         axes,
         rotation_amount,
         Quat::IDENTITY,
+        r1_sweep,
     );
     true
 }
@@ -383,7 +402,7 @@ impl Interaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller::{Controller, PointId, R3, SO3, SO3Context, SchemaId};
+    use crate::controller::{Controller, PointId, R1, R1Context, R3, SO3, SO3Context, SchemaId};
     use crate::isometry::Frame;
 
     fn frame(delta: Vec3, forward: Vec3, perspective: Vec3) -> FrameDelta {
@@ -426,9 +445,11 @@ mod tests {
         apply_controller_drag(
             &mut data,
             frame(Vec3::new(1.0, 2.0, 3.0), Vec3::Z, Vec3::ZERO),
+            ScreenDelta::default(),
             AxisConstraint::Y,
             0.2,
             Quat::IDENTITY,
+            240.0,
         );
         assert_eq!(data.as_r3().unwrap().translation, Vec3::new(0.0, 2.0, 0.0));
     }
@@ -444,8 +465,10 @@ mod tests {
         assert!(apply_point_drag(
             &mut point,
             frame(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec3::ZERO),
+            ScreenDelta::default(),
             AxisConstraint::X,
-            0.2
+            0.2,
+            240.0
         ));
         let translation = point
             .current_controller()
@@ -466,9 +489,11 @@ mod tests {
         apply_controller_drag(
             &mut data,
             frame(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec3::ZERO),
+            ScreenDelta::default(),
             AxisConstraint::default(),
             0.5,
             Quat::IDENTITY,
+            240.0,
         );
         let endpoint = data.as_so3().unwrap().decompose().swing * Vec3::Z;
         assert!(endpoint.dot(Vec3::X) > 0.0);
@@ -488,9 +513,11 @@ mod tests {
         apply_controller_drag(
             &mut data,
             frame(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec3::ZERO),
+            ScreenDelta::default(),
             AxisConstraint::default(),
             0.5,
             Quat::IDENTITY,
+            240.0,
         );
         let edited = *data.as_so3().unwrap();
         let swung = edited.rotation * context.axis;
@@ -509,13 +536,99 @@ mod tests {
         apply_controller_drag(
             &mut data,
             frame(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, Vec3::ZERO),
+            ScreenDelta::default(),
             AxisConstraint::X,
             0.5,
             Quat::IDENTITY,
+            240.0,
         );
         let decomposition = data.as_so3().unwrap().decompose();
         assert!(decomposition.angle > 0.0);
         assert!((decomposition.swing * Vec3::Z - Vec3::Z).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn r1_drag_follows_the_cursors_own_vertical_travel() {
+        let context = R1Context::new(0.0, 10.0);
+        let mut data = DataEnum::r1(context, R1::new(5.0));
+        // A tenth of the sweep is a tenth of the interval, and the frame delta
+        // and the held axes mean nothing to a number: only `drag.y` counts.
+        apply_controller_drag(
+            &mut data,
+            frame(Vec3::new(3.0, -7.0, 2.0), Vec3::Z, Vec3::ZERO),
+            ScreenDelta {
+                dx: 40.0,
+                dy: -24.0,
+            },
+            AxisConstraint::from_bools(true, true, true),
+            0.5,
+            Quat::IDENTITY,
+            240.0,
+        );
+        assert_eq!(data.as_r1().unwrap().value, 6.0, "up is more");
+        // Sideways is nothing.
+        apply_controller_drag(
+            &mut data,
+            frame(Vec3::ZERO, Vec3::Z, Vec3::ZERO),
+            ScreenDelta { dx: 300.0, dy: 0.0 },
+            AxisConstraint::default(),
+            0.5,
+            Quat::IDENTITY,
+            240.0,
+        );
+        assert_eq!(data.as_r1().unwrap().value, 6.0, "sideways is nothing");
+        // Down is less, and the interval's ends stop it.
+        apply_controller_drag(
+            &mut data,
+            frame(Vec3::ZERO, Vec3::Z, Vec3::ZERO),
+            ScreenDelta { dx: 0.0, dy: 24.0 },
+            AxisConstraint::default(),
+            0.5,
+            Quat::IDENTITY,
+            240.0,
+        );
+        assert_eq!(data.as_r1().unwrap().value, 5.0, "down is less");
+        // The interval's ends stop it.
+        apply_controller_drag(
+            &mut data,
+            frame(Vec3::ZERO, Vec3::Z, Vec3::ZERO),
+            ScreenDelta {
+                dx: 0.0,
+                dy: 2400.0,
+            },
+            AxisConstraint::default(),
+            0.5,
+            Quat::IDENTITY,
+            240.0,
+        );
+        assert_eq!(data.as_r1().unwrap().value, 0.0, "the interval's bottom");
+        apply_controller_drag(
+            &mut data,
+            frame(Vec3::ZERO, Vec3::Z, Vec3::ZERO),
+            ScreenDelta {
+                dx: 0.0,
+                dy: -2400.0,
+            },
+            AxisConstraint::default(),
+            0.5,
+            Quat::IDENTITY,
+            240.0,
+        );
+        assert_eq!(data.as_r1().unwrap().value, 10.0, "the interval's top");
+        // A drag that is not a number changes nothing.
+        apply_controller_drag(
+            &mut data,
+            frame(Vec3::ZERO, Vec3::Z, Vec3::ZERO),
+            ScreenDelta {
+                dx: 0.0,
+                dy: f32::NAN,
+            },
+            AxisConstraint::default(),
+            0.5,
+            Quat::IDENTITY,
+            240.0,
+        );
+        assert_eq!(data.as_r1().unwrap().value, 10.0, "a NaN drag does nothing");
     }
 
     #[test]

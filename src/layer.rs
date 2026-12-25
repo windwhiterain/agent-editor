@@ -1,11 +1,11 @@
 //! Pure construction of editor layer programs, resources, and render passes.
 
 use agent_renderer_core::{
-    BindGroupBinding, BindGroupLayoutEntry, BindGroupLayoutSpec, BlendMode, BufferId, BufferUsage,
-    ColorAttachment, CompareFunction, DepthAttachment, DepthState, DrawPass, LoadOp, Pass,
-    PipelineId, PipelineSpec, PrimitiveTopology, ShaderStages, Target, TextureFormat, TextureId,
-    TextureUsage, UniformBinding, VertexAttribute, VertexBufferBinding, VertexBufferLayoutSpec,
-    VertexFormat, VertexStepMode,
+    BindGroupBinding, BindGroupLayoutEntry, BindGroupLayoutSpec, BlendMode, BufferBindingType,
+    BufferId, BufferUsage, ColorAttachment, CompareFunction, DepthAttachment, DepthState,
+    DrawPass, LoadOp, Pass, PipelineId, PipelineSpec, PrimitiveTopology, ShaderStages, Target,
+    TextureFormat, TextureId, TextureUsage, UniformBinding, VertexAttribute, VertexBufferBinding,
+    VertexBufferLayoutSpec, VertexFormat, VertexStepMode,
 };
 
 use crate::camera::{UNIFORM_SIZE, matrix_bytes};
@@ -321,6 +321,7 @@ fn pipeline_spec(fragment: &str, blend: BlendMode) -> PipelineSpec {
             entries: vec![BindGroupLayoutEntry {
                 binding: 0,
                 visibility: ShaderStages::VERTEX,
+                binding_type: BufferBindingType::Uniform,
                 min_binding_size: Some(UNIFORM_SIZE as u64),
             }],
         }],

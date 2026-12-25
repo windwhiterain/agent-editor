@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 
 use glam::{Quat, Vec3};
 
+use crate::camera::ViewCamera;
 use crate::controller::{
-    AxisConstraint, Color, DataEnum, Group, Hit, Point, R3, SO3, SO3Context, Schema, SchemaId,
-    wrap_angle,
+    AxisConstraint, Color, DataEnum, Group, Hit, Point, R1, R1Context, R3, SO3, SO3Context, Schema,
+    SchemaId, wrap_angle,
 };
 use crate::geometry::GeometryBuilder;
 use crate::isometry::{Frame, rotation_from_to};
+use crate::protocol::View;
 
 /// Sizes used by the editor's gizmos.
 ///
@@ -30,6 +32,11 @@ pub struct GizmoStyle {
     pub arrow_head: f32,
     pub dial_radius: f32,
     pub swing_arc_radius: f32,
+    /// Radius of the dial an R1 controller is drawn as: a clock over its
+    /// interval. A world length, like the other radii.
+    pub clock_radius: f32,
+    /// The vertical drag, in pixels, that sweeps an R1's whole interval.
+    pub r1_sweep: f32,
     pub pick_radius: f32,
     /// Radius of the dot that is a closed point's switch.
     pub switch_radius: f32,
@@ -54,6 +61,8 @@ impl Default for GizmoStyle {
             arrow_head: 0.17,
             dial_radius: 0.34,
             swing_arc_radius: 0.5,
+            clock_radius: 0.34,
+            r1_sweep: 240.0,
             pick_radius: 4.0,
             switch_radius: 4.5,
             switch_ring: 9.0,
@@ -69,6 +78,9 @@ struct RenderState {
     axes: AxisConstraint,
     scale: f32,
     style: GizmoStyle,
+    /// The camera's own right and up: what an R1's clock is drawn in.
+    right: Vec3,
+    up: Vec3,
 }
 
 /// Builds all gizmo geometry for one frame.
@@ -77,6 +89,9 @@ struct RenderState {
 /// then the groups: a switch at each group's place, and, for an open one, the
 /// points of the group it currently shows. Nothing of a group that is closed is
 /// drawn, and a point that carries `handle = false` is not drawn at all.
+///
+/// `view` is the camera's: its height scales the pixel sizes, and its own
+/// right and up are the plane an R1's clock is drawn in.
 #[allow(clippy::too_many_arguments)]
 pub fn build_geometry(
     root: Option<&Point>,
@@ -85,16 +100,19 @@ pub fn build_geometry(
     snapped: Option<Hit>,
     dragging: bool,
     axes: AxisConstraint,
-    viewport_height: u32,
+    view: View,
     style: GizmoStyle,
 ) -> crate::geometry::Geometry {
     let mut builder = GeometryBuilder::default();
+    let camera = ViewCamera::from_view(view);
     let state = RenderState {
         snapped,
         dragging,
         axes,
-        scale: viewport_height.max(1) as f32 / style.reference_height.max(1.0),
+        scale: view.height.max(1) as f32 / style.reference_height.max(1.0),
         style,
+        right: camera.right,
+        up: camera.up,
     };
     if let Some(root) = root {
         visit_point(root, &state, schemas, &mut builder);
@@ -149,6 +167,9 @@ fn visit_point(
                 }
                 DataEnum::SO3 { context, data } => {
                     render_so3(builder, context, data, position, state, id.0)
+                }
+                DataEnum::R1 { context, data } => {
+                    render_r1(builder, context, data, position, color, state, id.0)
                 }
             }
         }
@@ -355,6 +376,66 @@ fn render_so3(
     builder.handle(tip, tip_radius, color, id);
 }
 
+/// The clock an R1 controller is drawn as: a dial facing the camera, the whole
+/// interval one turn of it, `min` at twelve o'clock and the hand turning
+/// clockwise from there.
+///
+/// It faces the camera because a number has no frame to be drawn in, and a
+/// dial lying in some fixed plane would be edge-on from half the views. The
+/// tick at twelve is where the interval starts — and where a full turn ends.
+fn render_r1(
+    builder: &mut GeometryBuilder,
+    context: R1Context,
+    data: R1,
+    position: Vec3,
+    color: Color,
+    state: &RenderState,
+    id: u32,
+) {
+    let scale = state.scale;
+    let style = state.style;
+    let radius = style.clock_radius;
+    let dial = Color::new(0.42, 0.46, 0.55, 1.0);
+    builder.arc(
+        position,
+        state.right,
+        state.up,
+        radius,
+        0.0,
+        std::f32::consts::TAU,
+        dial,
+        id,
+        style.guide_width * scale,
+    );
+    builder.segment(
+        position + state.up * radius * 0.8,
+        position + state.up * radius * 1.2,
+        dial,
+        id,
+        style.guide_width * scale,
+    );
+    let swept = context.fraction(data.value) * std::f32::consts::TAU;
+    if swept > 1.0e-3 {
+        // `arc` measures from `u` towards `v`; a clock measures from `up`
+        // towards `right`, which is the other way round.
+        builder.arc(
+            position,
+            state.right,
+            state.up,
+            radius,
+            std::f32::consts::FRAC_PI_2 - swept,
+            std::f32::consts::FRAC_PI_2,
+            color,
+            id,
+            style.data_width * scale,
+        );
+    }
+    let hand = state.up * swept.cos() + state.right * swept.sin();
+    let tip = position + hand * radius;
+    builder.segment(position, tip, color, id, style.data_width * scale);
+    builder.handle(tip, 4.5 * scale, color, id);
+}
+
 /// Red for positive twist, white for none, blue for negative twist.
 pub fn twist_color(angle: f32) -> Color {
     let amount = (wrap_angle(angle) / std::f32::consts::PI).clamp(-1.0, 1.0);
@@ -369,11 +450,21 @@ pub fn twist_color(angle: f32) -> Color {
 mod tests {
     use super::*;
     use crate::controller::{
-        Controller, Index, PointId, PointSet, R3, SO3, SO3Context, Schema, SchemaId,
+        Controller, Index, PointId, PointSet, R1, R1Context, R3, SO3, SO3Context, Schema, SchemaId,
     };
     use crate::geometry::{Geometry, VERTEX_STRIDE};
     use crate::isometry::Isometry;
     use glam::Mat3;
+
+    /// The camera every test is drawn from: the editor's own default orbit.
+    fn view() -> View {
+        let camera = crate::OrbitCamera::default();
+        View {
+            width: 960,
+            height: 720,
+            view_projection: camera.view_projection(960, 720).to_cols_array(),
+        }
+    }
 
     fn first_vertex(geometry: &Geometry, shape: usize) -> (Vec3, Vec3, Color) {
         let base = shape * 6 * VERTEX_STRIDE;
@@ -419,7 +510,7 @@ mod tests {
             None,
             false,
             AxisConstraint::default(),
-            720,
+            view(),
             style,
         );
         // A closed switch is one dot at the group's position: its rim and its
@@ -456,7 +547,7 @@ mod tests {
             None,
             false,
             AxisConstraint::default(),
-            720,
+            view(),
             style,
         );
         assert_eq!(open.shape_count, 1, "the ring alone");
@@ -503,7 +594,7 @@ mod tests {
             None,
             false,
             AxisConstraint::default(),
-            720,
+            view(),
             GizmoStyle::default(),
         );
         // The switch's ring at the group's place, then the point it holds: its
@@ -551,7 +642,7 @@ mod tests {
             Some(Hit::Point(point.id)),
             false,
             AxisConstraint::default(),
-            720,
+            view(),
             GizmoStyle::default(),
         );
         assert!(geometry.shape_count >= 3);
@@ -587,7 +678,7 @@ mod tests {
             Some(Hit::Point(point.id)),
             false,
             AxisConstraint::X,
-            720,
+            view(),
             style,
         );
         let direction = context.vector(Vec3::X).normalize_or_zero();
@@ -624,7 +715,7 @@ mod tests {
             Some(Hit::Point(point.id)),
             false,
             AxisConstraint::default(),
-            720,
+            view(),
             style,
         );
         let absolute = context * delta;
@@ -661,7 +752,7 @@ mod tests {
             Some(Hit::Point(point.id)),
             false,
             AxisConstraint::default(),
-            720,
+            view(),
             GizmoStyle::default(),
         );
         assert!(geometry.shape_count > 72);
@@ -672,5 +763,118 @@ mod tests {
             let (a, b, color) = first_vertex(&geometry, shape);
             a == Vec3::ZERO && (b - expected_tip).length() < 1.0e-5 && color == Color::WHITE
         }));
+    }
+
+    /// A point carrying one R1 controller, snapped, with the schema colour
+    /// `Color::GREEN` — and the shapes it is drawn as.
+    fn r1_clock(value: f32) -> (Vec3, GizmoStyle, Geometry) {
+        let position = Vec3::new(1.0, 2.0, -0.5);
+        let mut point = Point::new(
+            PointId::new(3),
+            SchemaId::new(1),
+            R3::new(position),
+            vec![Controller::r1(R1Context::new(10.0, 20.0), R1::new(value))],
+        );
+        point.current_controller = Index::new(0);
+        let schemas = BTreeMap::from([(SchemaId::new(1), Schema::new([Color::GREEN]))]);
+        let style = GizmoStyle::default();
+        let geometry = build_geometry(
+            Some(&point),
+            &[],
+            &schemas,
+            Some(Hit::Point(point.id)),
+            false,
+            AxisConstraint::default(),
+            view(),
+            style,
+        );
+        (position, style, geometry)
+    }
+
+    /// Whether some shape is a segment from `a` to `b` in `color`, to within
+    /// the rounding of a hand's trigonometry.
+    fn has_segment(geometry: &Geometry, a: Vec3, b: Vec3, color: Color) -> bool {
+        (0..geometry.shape_count as usize).any(|shape| {
+            let (from, to, found) = first_vertex(geometry, shape);
+            from.distance(a) < 1.0e-5 && to.distance(b) < 1.0e-5 && found == color
+        })
+    }
+
+    #[test]
+    fn an_r1_is_drawn_as_a_clock_over_its_interval() {
+        let camera = ViewCamera::from_view(view());
+        let (position, style, geometry) = r1_clock(12.5);
+        let radius = style.clock_radius;
+
+        // A quarter of the way through the interval is three o'clock: the hand
+        // points along the camera's own right, in the camera's plane.
+        assert!(
+            has_segment(
+                &geometry,
+                position,
+                position + camera.right * radius,
+                Color::GREEN
+            ),
+            "the hand, at a quarter of the interval"
+        );
+        // Twelve o'clock is where the interval starts, and it is ticked.
+        let dial = Color::new(0.42, 0.46, 0.55, 1.0);
+        assert!(
+            has_segment(
+                &geometry,
+                position + camera.up * radius * 0.8,
+                position + camera.up * radius * 1.2,
+                dial
+            ),
+            "the tick at the start of the interval"
+        );
+        // The dial is a whole circle of round-capped segments, and every shape
+        // is the point's own: the clock is drawn, not picked.
+        assert!(geometry.shape_count > 72);
+        for shape in 0..geometry.shape_count as usize {
+            let texel = from_pick_id_le_bytes(&all_floats(&geometry, shape)[7..11]);
+            assert_eq!(Hit::from_pick_id(texel), Hit::Point(PointId::new(3)));
+        }
+
+        // The bottom of the interval is twelve o'clock, a half is six, a
+        // quarter is three — and outside the interval the hand stays at the
+        // nearer end.
+        for (value, expected) in [
+            (10.0, camera.up),
+            (20.0, camera.up),
+            (15.0, -camera.up),
+            (17.5, -camera.right),
+            (9.0, camera.up),
+            (21.0, camera.up),
+        ] {
+            let (position, style, geometry) = r1_clock(value);
+            let tip = position + expected * style.clock_radius;
+            assert!(
+                has_segment(&geometry, position, tip, Color::GREEN),
+                "value {value} points at {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_r1_clock_is_drawn_only_for_the_snapped_point() {
+        let point = Point::new(
+            PointId::new(3),
+            SchemaId::new(1),
+            R3::new(Vec3::ZERO),
+            vec![Controller::r1(R1Context::new(0.0, 1.0), R1::new(0.5))],
+        );
+        let schemas = BTreeMap::from([(SchemaId::new(1), Schema::new([Color::GREEN]))]);
+        let geometry = build_geometry(
+            Some(&point),
+            &[],
+            &schemas,
+            None,
+            false,
+            AxisConstraint::default(),
+            view(),
+            GizmoStyle::default(),
+        );
+        assert_eq!(geometry.shape_count, 2, "the handle's rim and its disc");
     }
 }

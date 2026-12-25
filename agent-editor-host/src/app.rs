@@ -350,6 +350,8 @@ fn apply_bones_from_editor(bones: &mut [Bone], root: Option<&Point>) {
                     DataEnum::SO3 { data, .. } => {
                         bone.current.rotation = (bone.rest.rotation * data.rotation).normalize()
                     }
+                    // A number is not a transform: nothing here to write.
+                    DataEnum::R1 { .. } => {}
                 }
             }
             let current = parent.then(bone.current);
@@ -382,6 +384,8 @@ fn sync_editor(root: Option<&mut Point>, bones: &[Bone]) {
                         SO3Context::new(Mat3::from_quat(rest.rotation), Vec3::Z, Mat3::IDENTITY);
                     *data = SO3::new(rest.rotation.conjugate() * current.rotation);
                 }
+                // A number is not a transform: nothing here to write.
+                DataEnum::R1 { .. } => {}
             }
         }
         for child in &mut point.children {

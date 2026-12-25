@@ -6,7 +6,10 @@
 //!
 //! Its tree is made of [`Point`]s. A point may carry a [`Group`]: related
 //! points on a switch the editor draws beside it, shown when that switch is
-//! clicked and hidden when it is clicked again.
+//! clicked and hidden when it is clicked again. A point's controllers are R3
+//! (a translation in a frame), SO3 (a rotation about a stick) or R1 (a number
+//! in an interval, drawn as a clock facing the camera and dragged by the
+//! cursor's vertical travel).
 pub mod camera;
 pub mod controller;
 pub mod editor;
@@ -21,7 +24,8 @@ pub mod protocol;
 pub use camera::{CameraMath, OrbitCamera, ViewCamera};
 pub use controller::{
     AxisConstraint, Color, Controller, Cotroller, DataEnum, Group, Hit, Index, POINT_ID_MASK,
-    Point, PointId, PointSet, R3, SO3, SO3Context, SWITCH_BASE, Schema, SchemaId, SwingTwist,
+    Point, PointId, PointSet, R1, R1Context, R3, SO3, SO3Context, SWITCH_BASE, Schema, SchemaId,
+    SwingTwist,
 };
 pub use editor::Editor;
 pub use geometry::{Geometry, GeometryBuilder, VERTEX_STRIDE, VERTICES_PER_SHAPE};

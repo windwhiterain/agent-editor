@@ -73,11 +73,11 @@ snap 到的 point 的 `current_controller`：
 - 按它的数据画在 point 的位置；
 - 鼠标拖动修改它的 edited data。
 
-| | `C` = `Frame { origin, linear }`，`E` = R3 | `C` = `{ linear, axis, scale }`，`E` = SO3 |
-|---|---|---|
-| 含义 | `linear` 把关节的父坐标系向量映到世界（带缩放、镜像、剪切），`origin` 是关节在世界里静止的位置；`E` 是局部平移减去静止平移 | `linear` 是不含自身缩放的静止基，`scale` 是那份缩放，`axis` 是关节自身空间里骨棒的方向；`E` 是相对静止的局部旋转。编辑夹在 `linear` 和 `scale` 之间：`linear · E · scale` |
-| 画 | `C.origin` 到 `C.origin + C.linear · E` 的线段；按住 Q/W/E 显示沿 `C.linear` 的 x/y/z 像的轴轨 | 对 `E` 关于 `C.axis` 做 swing-twist 分解；箭头从 `C.linear · C.axis` 旋转出去；按 twist 角红（+）/ 白（0）/ 蓝（−）着色 |
-| 改 | 屏幕拖动换算成 point 位置处的世界位移，`E += C.linear⁻¹ · delta`；Q/W/E 把 delta 约束到 `C` 的 x/y/z 轴，可组合 | delta 经 `(C.linear · E)⁻¹` 进关节自身空间；不按键把 swing 的单位端点移向 delta，Q 把 twist 移向 delta |
+| | `C` = `Frame { origin, linear }`，`E` = R3 | `C` = `{ linear, axis, scale }`，`E` = SO3 | `C` = `R1Context { min, max }`，`E` = R1 |
+|---|---|---|---|
+| 含义 | `linear` 把关节的父坐标系向量映到世界（带缩放、镜像、剪切），`origin` 是关节在世界里静止的位置；`E` 是局部平移减去静止平移 | `linear` 是不含自身缩放的静止基，`scale` 是那份缩放，`axis` 是关节自身空间里骨棒的方向；`E` 是相对静止的局部旋转。编辑夹在 `linear` 和 `scale` 之间：`linear · E · scale` | 一个实数，活在 context 给的区间里。它不在任何 frame 里读，所以 `DataEnum::frame()` 对它返回单位 frame |
+| 画 | `C.origin` 到 `C.origin + C.linear · E` 的线段；按住 Q/W/E 显示沿 `C.linear` 的 x/y/z 像的轴轨 | 对 `E` 关于 `C.axis` 做 swing-twist 分解；箭头从 `C.linear · C.axis` 旋转出去；按 twist 角红（+）/ 白（0）/ 蓝（−）着色 | 一个朝向相机的钟表（`GizmoStyle::clock_radius`）：整个区间是表盘的一圈，`min` 在 12 点方向，数值增大时指针顺时针走，12 点处有一道刻度；已扫过的那段弧用 controller 的颜色 |
+| 改 | 屏幕拖动换算成 point 位置处的世界位移，`E += C.linear⁻¹ · delta`；Q/W/E 把 delta 约束到 `C` 的 x/y/z 轴，可组合 | delta 经 `(C.linear · E)⁻¹` 进关节自身空间；不按键把 swing 的单位端点移向 delta，Q 把 twist 移向 delta | 光标自己的 `drag.y`：向上拖增大，向下拖减小；`GizmoStyle::r1_sweep` 像素（随视口高度缩放）扫完整个区间；数值被夹在区间里；Q/W/E 对它没有意义 |
 
 ## Flow
 
@@ -91,7 +91,8 @@ snap 到的 point 的 `current_controller`：
 
 愿景里"controller 随几何穿过 PCG 图"是远景；今天落地的是它的基础：
 
-- 两个 controller variant：R3（`Frame` + 平移）和 SO3（`SO3Context { linear, axis, scale }` + 四元数）。
+- 三个 controller variant：R3（`Frame` + 平移）、SO3（`SO3Context { linear, axis, scale }` + 四元数）和 R1（`R1Context { min, max }` + 一个实数）。
+  - R1 还没有写进 `SPEC.md`（spec 只由用户改）；它的 context、区间上的钟表和 `drag.y` 的语义来自下游 `agent-animation` 的 time 曲线 remap 需求，实现见 `src/controller.rs` 的 `R1` / `R1Context` 与 `src/gizmo.rs` 的 `render_r1`。
 - `Point` / `Group` / `Schema`、ID 纹理拾取、gizmo 几何、图级 layer 协议、`Editor` 状态机。
 - 库本身不依赖 `wgpu`、`winit`、`pollster` 或 renderer 后端；它用 `agent-renderer-core` 的图 schema 表达 layer，窗口、相机、场景、帧循环和 renderer 属于下游 `agent-editor-host`。
 - `agent-editor-host` 是参考下游：一个 ISO 骨骼树，演示 context 派生和 edited data 回写。
@@ -99,7 +100,7 @@ snap 到的 point 的 `current_controller`：
 还没有的：
 
 - PCG 计算图不在库里。controller 在图里怎么传播由下游的管线决定，库只要求它以 `(C, E)` 的形式进出。
-- 只有 R3 / SO3 两个 variant。
+- 只有 R3 / SO3 / R1 三个 variant。
 - 没有独立的 agent IPC 协议；agent 修改 edited data 就是直接写 `Point` 里的数据。
 
 ## 运行
@@ -124,6 +125,7 @@ cargo run -p agent-editor-host --bin iso_transform_tree -- --smoke
 - 左键拖动：编辑当前 controller。
   - R3：point 的点跟随光标移动。
   - SO3：默认把箭头朝拖动方向摆动。
+  - R1：数值随光标的上下移动变化——上增下减，整个区间对应 `r1_sweep` 像素。
 - `Q` / `W` / `E`：
   - R3：分别约束 context 的 X / Y / Z 轴，可组合；按住时会显示对应的轴轨。
   - SO3：不按键调整 swing，`Q` 调整 twist。
@@ -134,12 +136,12 @@ cargo run -p agent-editor-host --bin iso_transform_tree -- --smoke
 
 ### `agent-editor`（无 GPU）
 
-- `src/controller.rs`：带独立 context 的 `DataEnum`、`R3`、`SO3`、`SO3Context`、`Schema`、`Point`、`Group`、`Hit`、swing-twist 分解与控制器语义。
+- `src/controller.rs`：带独立 context 的 `DataEnum`、`R3`、`SO3`、`SO3Context`、`R1`、`R1Context`、`Schema`、`Point`、`Group`、`Hit`、swing-twist 分解与控制器语义。
 - `src/isometry.rs`：静止帧 `Frame`（可带缩放、镜像、剪切）、刚体 `Isometry` 和最短弧旋转。
 - `src/camera.rs`：轨道相机，以及从下游 `View` 推导相机基和透视尺度。
 - `src/input.rs`：与窗口无关的输入词汇、屏幕 delta 到 controller context 的转换、Q/W/E 轴约束、拖动与待解析拾取状态。
 - `src/geometry.rs`：圆点、圆环、圆头线段和带屏幕偏移的圆形的 CPU 几何生成。
-- `src/gizmo.rs`：point 的点与描边、group 开关的圆点/环（画在 group 自己的位置上）、R3 context 线段/轴轨、SO3 context 箭头/扭角配色/描边和 `GizmoStyle`。
+- `src/gizmo.rs`：point 的点与描边、group 开关的圆点/环（画在 group 自己的位置上）、R3 context 线段/轴轨、SO3 context 箭头/扭角配色/描边、R1 的钟表和 `GizmoStyle`。`build_geometry` 收的是下游的 `View`（不只是高度）：R1 的表盘画在相机的 right/up 平面里，所以从哪个角度看都是正对着的。
 - `src/picking.rs`：point ID 编码、原始 RGBA8 区域解析和最近非零 ID 搜索。
 - `src/protocol.rs`：`View`、`LayerProgram`、`LayerFrame`、`PickQuery`、`PickRegion`。
 - `src/layer.rs`：形状顶点字节、camera uniform、pipeline 声明与颜色/ID pass。
