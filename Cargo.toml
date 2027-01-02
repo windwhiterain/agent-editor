@@ -9,7 +9,7 @@ members = ["agent-editor-host"]
 resolver = "3"
 
 [dependencies]
-agent-renderer-core = { path = "../agent-renderer/crates/agent-renderer-core" }
+agent-renderer-core = { git = "https://github.com/windwhiterain/agent-renderer.git", rev = "3740a9d2c58efe750e8526cf39a1f5ccb9ba3d15" }
 glam = "0.30"
 serde = { version = "1", features = ["derive"] }
 
