@@ -2,9 +2,9 @@
 
 use agent_renderer_core::{
     BindGroupBinding, BindGroupLayoutEntry, BindGroupLayoutSpec, BlendMode, BufferBindingType,
-    BufferId, BufferUsage, ColorAttachment, CompareFunction, DepthAttachment, DepthState,
-    DrawPass, LoadOp, Pass, PipelineId, PipelineSpec, PrimitiveTopology, ShaderStages, Target,
-    TextureFormat, TextureId, TextureUsage, UniformBinding, VertexAttribute, VertexBufferBinding,
+    BufferId, BufferUsage, ColorAttachment, CompareFunction, DepthAttachment, DepthState, DrawPass,
+    LoadOp, Pass, PipelineId, PipelineSpec, PrimitiveTopology, ShaderStages, Target, TextureFormat,
+    TextureId, TextureUsage, UniformBinding, VertexAttribute, VertexBufferBinding,
     VertexBufferLayoutSpec, VertexFormat, VertexStepMode,
 };
 
